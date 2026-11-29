@@ -1,6 +1,6 @@
 # FastAPI Week 2
 
-一个用于系统学习 FastAPI 的后端练习项目。项目从基础路由开始，逐步覆盖 Pydantic 数据校验、分层架构、MySQL 持久化、JWT 用户认证、文件上传、外部 API 调用、pytest 接口测试、Redis 缓存、Docker 容器化与 Docker Compose 编排，以及基于 DeepSeek 的 AI 问答、文本总结与信息提取接口（提示词模板化，支持少样本，问答支持 SSE 流式输出）；并在其之上实现多轮会话持久化、上下文管理与用户会话隔离，最终形成一个结构清晰、可运行、可测试的 FastAPI 应用。
+一个用于系统学习 FastAPI 的后端练习项目。项目从基础路由开始，逐步覆盖 Pydantic 数据校验、分层架构、MySQL 持久化、JWT 用户认证、文件上传、外部 API 调用、pytest 接口测试、Redis 缓存、Docker 容器化与 Docker Compose 编排，以及基于 DeepSeek 的 AI 问答、文本总结与信息提取接口（提示词模板化，支持少样本，问答支持 SSE 流式输出）；并在其之上实现多轮会话持久化、上下文管理与用户会话隔离，以及 RAG 知识库（文档解析、向量化、语义检索与检索增强问答），最终形成一个结构清晰、可运行、可测试的 FastAPI 应用。
 
 - 主应用入口：`app/main.py`
 - 交互式接口文档：<http://127.0.0.1:8000/docs>
@@ -18,6 +18,7 @@
 | 认证 | JWT（PyJWT）、Argon2 密码哈希（pwdlib） |
 | 外部请求 | httpx |
 | 大模型 | OpenAI SDK（AsyncOpenAI）、DeepSeek API |
+| RAG | ChromaDB（持久化向量库）、sentence-transformers（BAAI/bge-small-zh-v1.5）、PyMuPDF、PyTorch |
 | 流式输出 | SSE（FastAPI 内置 `EventSourceResponse`） |
 | 服务器 | Uvicorn |
 | 容器化 | Docker、Docker Compose |
@@ -35,6 +36,7 @@
 - **AI 能力**：`POST /ai/chat` 问答、`POST /ai/summarize` 文本总结、`POST /ai/extract` 信息提取，统一通过 OpenAI SDK 异步调用 DeepSeek，返回回答文本与模型名；提示词集中在 `app/ai/prompts.py`，提取接口可切换零样本 / 少样本；未配置 API Key 或请求受限返回 503，请求超时返回 504，认证 / 连接 / 服务端错误返回 502。
 - **流式问答（SSE）**：`POST /ai/chat/stream` 通过 Server-Sent Events 逐段推送回答，`delta` 事件携带增量文本，正常结束发送 `done`，异常发送 `error`；客户端断开后停止生成。
 - **多轮会话**：会话与消息持久化到 MySQL（`conversations` / `chat_messages`）；支持创建会话、会话列表与历史消息恢复；会话内对话自动拼接最近历史作为上下文，Redis 缓存每个会话最近 20 条消息（key 为 `chat:conversation:{id}`，TTL 24 小时），缓存缺失时从 MySQL 回填；所有会话接口都按当前用户校验归属，越权访问统一返回 404。
+- **RAG 知识库**：`POST /rag/ingest` 上传 `.pdf` / `.txt`（最大 10MB），解析后按 500 字符、100 字符重叠切分，用 bge-small-zh-v1.5 向量化（512 维）写入本地 ChromaDB（余弦距离）；`POST /rag/query` 语义检索最相关的 top_k（默认 3）个片段，拼入参考资料后交给 DeepSeek 作答，返回答案与带来源、距离的引用片段；文档 ID 由内容 SHA-256 前 16 位生成，重复上传相同内容不会产生重复向量。
 - **基础设施**：健康检查、请求耗时中间件（响应头 `X-Process-Time`）、CORS（允许 Vite 开发服务器跨域）。
 - **自动化测试**：pytest + TestClient，使用独立测试数据库，覆盖认证、用户、文件上传、健康检查与提示词消息构造。
 
@@ -46,7 +48,7 @@ FastAPI-week2/
 │   ├── main.py                   # 应用入口：创建 FastAPI 实例、注册中间件 / CORS / 路由、自动建表
 │   ├── ai/                       # 大模型接入层
 │   │   ├── client.py             # AsyncOpenAI 客户端（lru_cache 复用）、generate_answer() 与 stream_answer()
-│   │   ├── prompts.py            # 系统提示词与消息构造：chat / summary / extract（含少样本）
+│   │   ├── prompts.py            # 系统提示词与消息构造：chat / summary / extract（含少样本）/ rag
 │   │   ├── prompt_experiment.py  # temperature 对比实验脚本（独立运行，不参与应用）
 │   │   └── llm_test.py           # DeepSeek 同步调用练习脚本（独立运行，不参与应用）
 │   ├── api/                      # 路由层：只处理 HTTP 请求与响应
@@ -57,6 +59,7 @@ FastAPI-week2/
 │   │   ├── external.py           # /external 调用 GitHub API
 │   │   ├── files.py              # /files 文件上传
 │   │   ├── health.py             # /health/ 健康检查
+│   │   ├── rag.py                # /rag 文档入库与知识库问答
 │   │   └── users.py              # /users 用户相关接口（整体需要登录，详情接口带缓存）
 │   ├── cache/                    # 缓存层
 │   │   ├── chat_cache.py         # 会话消息缓存：读取 / 追加 / 清理（key = chat:conversation:{id}）
@@ -73,9 +76,16 @@ FastAPI-week2/
 │   ├── models/
 │   │   ├── conversation.py       # Conversation / ChatMessage ORM 模型，映射 conversations / chat_messages 表
 │   │   └── user.py               # User ORM 模型（含 password_hash），映射 users 表
+│   ├── rag/                      # RAG 流水线
+│   │   ├── document_loader.py    # TXT / PDF 解析（PyMuPDF，PDF 按页标注并跳过空白页）
+│   │   ├── text_splitter.py      # 固定长度切分（500 字符，重叠 100，参数校验）
+│   │   ├── embedding.py          # bge-small-zh-v1.5 向量化（lru_cache 复用，优先 CUDA）
+│   │   ├── vector_store.py       # ChromaDB 持久化集合 knowledge_base（余弦空间）
+│   │   └── rag_service.py        # 文档入库、语义检索、拼接参考资料并调用大模型
 │   ├── schemas/
 │   │   ├── ai.py                 # ChatRequest / ChatResponse / TextRequest / ExtractRequest，以及会话与消息模型
 │   │   ├── auth.py               # 登录 / Token 响应模型
+│   │   ├── rag.py                # RAGQueryRequest / RAGQueryResponse
 │   │   └── user.py               # UserCreate / UserUpdate / UserResponse
 │   └── services/                 # 业务逻辑层
 │       ├── ai_service.py         # AI 业务：构造消息并调用大模型（chat / stream chat / summarize / extract）
@@ -89,9 +99,18 @@ FastAPI-week2/
 │   ├── conftest.py               # 测试数据库、TestClient、auth_headers fixture
 │   ├── test_ai_prompts.py        # 提示词消息构造测试（不调用真实模型）
 │   ├── test_auth.py              # 注册 / 登录 / 当前用户测试
+│   ├── test_document_loader.py   # TXT / PDF 解析（依赖 data/documents 下的本地文件）
+│   ├── test_embedding.py         # 批量 / 单条向量化与 512 维向量长度
 │   ├── test_files.py             # 文件上传测试
 │   ├── test_health.py            # 健康检查与参数校验测试
-│   └── test_users.py             # 用户接口认证与查询测试
+│   ├── test_rag_ingest.py        # 入库流程测试（临时文件 + monkeypatch 向量写入）
+│   ├── test_text_splitter.py     # 固定长度切分与重叠
+│   ├── test_users.py             # 用户接口认证与查询测试
+│   └── test_vector_store.py      # Chroma 写入与语义检索
+│
+├── data/                         # RAG 运行时数据（已加入 .gitignore）
+│   ├── documents/                # 上传的原始文档（以 UUID 重命名保存）
+│   └── chroma/                   # ChromaDB 持久化目录
 │
 ├── examples/
 │   └── redis_demo.py             # Redis 基础操作练习脚本（独立运行，不参与应用）
@@ -118,6 +137,7 @@ FastAPI-week2/
 - Redis（已启动，默认 `localhost:6379`）
 - Git
 - Docker + Docker Compose（可选，用于容器化 / 编排运行）
+- RAG 首次运行需联网下载 embedding 模型，并为 torch、ChromaDB 与模型预留数 GB 磁盘空间
 
 ### 2. 克隆项目并安装依赖
 
@@ -441,6 +461,73 @@ Redis key 与 MySQL 查询条件都带 `conversation_id`，不同会话的上下
 
 > **已知限制**：发送消息不会更新 `conversations.updated_at`，会话列表排序反映的是创建时间，而不是最后聊天时间。
 
+## RAG 知识库问答
+
+### 1. 处理流程
+
+**入库**（`POST /rag/ingest`）：
+
+1. 校验扩展名（仅 `.txt` / `.pdf`）、文件非空、大小不超过 10MB；
+2. 文件以 `{uuid4().hex}{扩展名}` 重命名保存到 `data/documents/`；
+3. `document_loader.py` 解析文本：TXT 按 UTF-8 读取；PDF 用 PyMuPDF 逐页提取，跳过空白页，并在每页文本前加 `[第N页` 标记；
+4. `split_text()` 按 500 字符切分、100 字符重叠，丢弃纯空白片段；
+5. `embed_texts()` 用 `BAAI/bge-small-zh-v1.5` 批量生成 512 维归一化向量；
+6. 以内容 SHA-256 的前 16 位作为 `document_id`，向量以 `{document_id}_{index}` 为 ID `upsert` 到 ChromaDB 的 `knowledge_base` 集合（余弦距离），元数据保存 `source` / `document_id` / `chunk_index`。
+
+**查询**（`POST /rag/query`）：
+
+1. `embed_query()` 把问题向量化；
+2. Chroma 检索 top_k 个最相似片段（`n_results = min(top_k, collection.count())`）；
+3. 每个片段按 `[资料N]` + 来源 + 内容拼成参考资料；
+4. 参考资料与 `RAG_SYSTEM_PROMPT` 一起构造 messages，调用 `generate_answer()`；
+5. 返回 `answer` 与 `sources`（`source` / `chunk_index` / `content` / `distance`），Chroma 余弦距离越小表示越相似。
+
+### 2. 组件说明
+
+- `app/rag/document_loader.py`：`load_txt()` / `load_pdf()` / `load_document()`，按扩展名分发，不支持的类型抛 `ValueError`。
+- `app/rag/text_splitter.py`：`split_text(text, chunk_size=500, overlap=100)`，固定字符窗口滑动切分；`chunk_size <= 0` 或 `0 <= overlap < chunk_size` 不满足时抛 `ValueError`。
+- `app/rag/embedding.py`：`get_embedding_model()` 用 `lru_cache(maxsize=1)` 复用模型，有 CUDA 时用 GPU，否则用 CPU；`embed_texts()` 批量向量化，`embed_query()` 处理单个问题，均开启 `normalize_embeddings=True`。
+- `app/rag/vector_store.py`：在模块导入时创建 `PersistentClient(path="data/chroma")` 和集合 `knowledge_base`（`hnsw:space=cosine`）；`add_documents()` 用 `upsert` 写入原文、向量与元数据，`search_documents()` 返回 `content` / `metadata` / `distance`。
+- `app/rag/rag_service.py`：`ingest_document()` 串联「解析 → 切分 → 生成 document_id → 写库」，`retrieve_context()` 封装检索，`rag_answer()` 组装参考资料并调用大模型。
+- `app/ai/prompts.py` 中的 `RAG_SYSTEM_PROMPT`：要求优先依据参考资料回答、不编造资料外内容、资料不足时明确说明，并标注来源。
+
+### 3. 接口
+
+| Endpoint | 请求 | 说明 |
+| --- | --- | --- |
+| `POST /rag/ingest` | multipart 表单，字段名 `file` | 上传并入库，返回 `{"filename": "...", "document_id": "...", "chunk_count": N}` |
+| `POST /rag/query` | `{"question": "...", "top_k": 3}` | 知识库问答；`question` 1–4000 字符，`top_k` 1–10，默认 3 |
+
+- 两个接口都**不需要登录**。
+- 入库响应中的 `filename` 是存储文件名（UUID），不是上传时的原始文件名。
+
+### 4. 配置与依赖
+
+- RAG 没有新增环境变量；入库不调用大模型，只有 `/rag/query` 需要 `DEEPSEEK_API_KEY`（配置方式同 `/ai/*`）。
+- 首次调用向量化会从 HuggingFace 下载 `BAAI/bge-small-zh-v1.5`（需要网络），之后模型常驻进程内存。
+- `requirements.txt` 中的 torch 固定为 CUDA 12.4 的 wheel（`torch==2.6.0+cu124`），Windows / Linux 的 NVIDIA 环境可直接安装；纯 CPU 或 macOS 环境需要自行安装对应平台的 torch 版本，否则 `pip install -r requirements.txt` 会失败。
+- Chroma 数据保存在 `data/chroma/`，上传的原始文档保存在 `data/documents/`，两者都已加入 `.gitignore`；删除 `data/chroma/` 目录即可清空知识库。
+
+### 5. 错误映射
+
+| 状态码 | 场景 |
+| --- | --- |
+| 400 | 文件扩展名不是 `.pdf` / `.txt`，或文件内容为空 |
+| 413 | 上传文件超过 10MB |
+| 422 | `question` 为空 / 超过 4000 字符，或 `top_k` 不在 1–10 |
+| 500 | 文档解析、切分、向量化或写入 Chroma 失败，统一返回 `{"detail": "文档处理失败"}`；问答过程中任意异常（含未配置 `DEEPSEEK_API_KEY`、超时、知识库为空），统一返回 `{"detail": "知识库问答失败"}` |
+
+> **注意**：`/rag/*` 没有复用 `/ai/*` 的 502 / 503 / 504 细分错误映射，模型层异常一律表现为 500。
+
+> **已知限制**：
+>
+> - 上传与查询接口均未鉴权，任何能访问服务的人都可以向知识库写入文档或发起查询。
+> - 上传文件以 UUID 重命名保存，响应和 `sources` 中的 `source` 都是 UUID 文件名，不是原始文件名；溯源时需要对照 `data/documents/`。
+> - 入库在 `async` 路由中同步执行，解析、向量化和写 Chroma 都会阻塞事件循环；首次入库还要加载模型，耗时更长。
+> - 知识库为空时 `n_results` 为 0，Chroma 会抛异常，`/rag/query` 返回 500。
+> - 相同内容重复上传会命中同一批向量 ID（覆盖而非新增），但每次都会在 `data/documents/` 多保存一份文件，`source` 元数据也会更新为最新一次的文件名；旧文件不会自动清理。
+> - 切分方式为固定字符窗口，可能从句子中间截断，也未针对中文标点做优化。
+
 ## 运行方式
 
 在**项目根目录**启动主应用：
@@ -462,7 +549,7 @@ python -m uvicorn app.main:app --reload
 - Swagger UI：<http://127.0.0.1:8000/docs>
 - ReDoc：<http://127.0.0.1:8000/redoc>
 
-> **提示**：`/users/`、`/files/`、`/health/` 带结尾斜杠，请求不带斜杠的路径会收到 307 重定向；`/auth/...`、`/external/...`、`/cache/...`、`/ai/...` 不带结尾斜杠。
+> **提示**：`/users/`、`/files/`、`/health/` 带结尾斜杠，请求不带斜杠的路径会收到 307 重定向；`/auth/...`、`/external/...`、`/cache/...`、`/ai/...`、`/rag/...` 不带结尾斜杠。
 
 ## Docker 容器化
 
@@ -596,6 +683,8 @@ Authorization: Bearer <access_token>
 | GET | `/ai/conversations` | 当前用户的会话列表 | 是 |
 | GET | `/ai/conversations/{conversation_id}/messages` | 会话历史消息 | 是 |
 | POST | `/ai/conversations/{conversation_id}/chat/stream` | 会话内流式对话（SSE） | 是 |
+| POST | `/rag/ingest` | RAG 文档入库（PDF / TXT） | 否 |
+| POST | `/rag/query` | RAG 知识库问答 | 否 |
 | POST | `/cache/test/{key}` | 写入缓存（TTL 60 秒） | 否 |
 | GET | `/cache/test/{key}` | 读取缓存 | 否 |
 | GET | `/cache/test/{key}/ttl` | 查看剩余 TTL | 否 |
@@ -667,6 +756,15 @@ curl -N -X POST http://127.0.0.1:8000/ai/conversations/1/chat/stream \
   -H "Content-Type: application/json" \
   -d '{"message":"我正在学习Python，目前已经掌握基础语法。"}'
 
+# RAG 入库：只支持 PDF / TXT，最大 10MB，返回 document_id 与 chunk_count
+curl -X POST http://127.0.0.1:8000/rag/ingest \
+  -F "file=@your_document.txt"
+
+# RAG 问答：先入库再提问，返回 answer 与 sources（来源片段、chunk_index、distance）
+curl -X POST http://127.0.0.1:8000/rag/query \
+  -H "Content-Type: application/json" \
+  -d '{"question":"人工智能有哪些研究方向？","top_k":3}'
+
 # 文本总结：按「一句话概括 / 主要内容 / 关键数据」输出
 curl -X POST http://127.0.0.1:8000/ai/summarize \
   -H "Content-Type: application/json" \
@@ -695,12 +793,12 @@ curl http://127.0.0.1:8000/cache/demo
 | --- | --- |
 | 201 | 创建成功（注册、创建用户、上传文件） |
 | 204 | 删除成功 |
-| 400 | 用户名已存在、文件格式不支持 |
+| 400 | 用户名已存在、文件格式不支持、RAG 上传文件为空 |
 | 401 | 未登录、Token 无效 / 过期、账号或密码错误 |
 | 404 | 用户不存在、GitHub 用户不存在、会话不存在或无权访问 |
-| 413 | 上传文件超过 5MB |
+| 413 | 上传文件超过 5MB（`/files/`）或 10MB（`/rag/ingest`） |
 | 422 | 请求参数 / 请求体校验失败 |
-| 500 | 访问 `/cache/*` 或 `GET /users/{user_id}` 时 Redis 未启动或连接失败 |
+| 500 | 访问 `/cache/*` 或 `GET /users/{user_id}` 时 Redis 未启动或连接失败；RAG 文档处理或知识库问答失败 |
 | 502 | 外部 API 请求失败；大模型认证失败、连接失败或返回错误状态码 |
 | 503 | 未配置 `DEEPSEEK_API_KEY`、大模型返回空回答，或请求受限 / 账户额度不足 |
 | 504 | 请求大模型超时 |
@@ -724,6 +822,9 @@ pytest tests/test_auth.py -v
 - `.env` 中的 `TEST_DATABASE_URL` 必须指向一个**独立的测试数据库**。
 - `GITHUB_TOKEN` 也必须配置：`tests/conftest.py` 会导入 `app.main`，而 `app/api/external.py` 在导入时就要求该变量存在。
 - Redis 必须已启动：`GET /users/{user_id}` 会先读缓存，`test_get_user_not_found` 依赖 Redis 连接。
+- `test_document_loader.py` 的 TXT 用例直接读取 `data/documents/AI学习资料.txt`，缺失会失败；`data/documents/实验3任务书.pdf` 可选，缺失时该用例跳过。`test_rag_ingest.py` 使用 `tmp_path` 临时文件并 monkeypatch 向量写入，不依赖本地文件、不加载模型、不写 Chroma。
+- 首次运行 `test_embedding.py` / `test_vector_store.py` 需要联网下载 `BAAI/bge-small-zh-v1.5`，并加载到内存，耗时明显长于其他用例。
+- 导入 `app.main` 现在会连带导入 `app.api.rag` → `chromadb`、`torch`、`sentence-transformers`，这些依赖必须安装；同时会在项目根目录创建 `data/chroma/`。
 
 ### 测试机制
 
@@ -742,6 +843,11 @@ pytest tests/test_auth.py -v
 | `tests/test_auth.py` | 注册成功 / 重名、登录成功 / 密码错误、`/auth/me` 无 Token / 有 Token |
 | `tests/test_users.py` | 未登录访问返回 401、登录后查询列表、查询不存在的用户返回 404（先读缓存未命中，再查库） |
 | `tests/test_files.py` | 上传合法 `.txt` 返回 201、上传 `.exe` 返回 400 |
+| `tests/test_document_loader.py` | TXT 解析结果非空；PDF 解析（文件不存在时跳过） |
+| `tests/test_text_splitter.py` | 固定窗口切分与重叠结果（6 字符窗口、2 字符重叠） |
+| `tests/test_embedding.py` | 批量向量化返回 2 条 512 维向量，单条问题同样为 512 维 |
+| `tests/test_vector_store.py` | 写入 4 条片段后按语义检索 top_k=2 |
+| `tests/test_rag_ingest.py` | 入库流程：临时 TXT 的切分数量、`document_id` 长度、`source` 透传；空文档抛 `ValueError`（拦截向量写入，不加载模型） |
 
 > **提示**：上传测试会在 `uploads/` 目录留下测试文件；该目录已加入 `.gitignore`，不会提交到 Git。
 
@@ -750,6 +856,8 @@ pytest tests/test_auth.py -v
 > **提示**：`tests/test_ai_prompts.py` 只测试消息构造，不会调用真实模型；`/ai/*` 接口本身（包括 `/ai/chat/stream` 流式接口）未编写自动化测试，现有 pytest 用例不依赖 `DEEPSEEK_API_KEY`（应用启动不要求该变量）。
 
 > **提示**：多轮会话接口目前没有 pytest 自动化用例，需结合 MySQL 与 Redis 手动验证：创建会话 → 多轮流式对话 → 检查 `chat_messages` 与 `chat:conversation:{id}` 缓存 → 用另一个用户的 token 验证越权返回 404。
+
+> **提示**：RAG 测试中只有 `test_vector_store.py` 会操作真实的 `data/chroma/`：它把 4 条测试片段（`source=test.txt`、`document_id=test_document`）写入 `knowledge_base` 集合，运行后知识库会残留这些数据；`test_rag_ingest.py` 已拦截向量写入，不会污染知识库。`/rag/*` 接口本身没有 pytest 用例，需手动验证上传 → 查询 → 检查 `sources` 的流程。
 
 > **提示**：`reset_database` 只重建测试数据库，**不会清理 Redis**。若用例涉及已缓存的用户，需手动删除对应 key，否则可能读到上一条用例留下的数据。
 
@@ -920,6 +1028,19 @@ pytest tests/test_auth.py -v
 - **修复**：流式路由路径参数拼写错误（`{conversion_id}` → `{conversation_id}`），否则请求会因缺少 query 参数返回 422；`get_cached_messages()` 中 `json.loads` 误传整个 list，修复后第二轮对话才能正确读取缓存历史。
 - **已知限制**：发送消息不会更新 `conversations.updated_at`，会话列表按创建时间而非最后聊天时间排序。
 
+### Day 16：RAG 知识库问答（文档解析、向量化与语义检索）
+
+- **依赖**：新增 `chromadb`、`sentence-transformers`、`PyMuPDF`、`torch` 等，依赖清单已重新导出并转为 UTF-8（见文末说明）。
+- **文档解析**：`app/rag/document_loader.py` 支持 TXT（UTF-8）与 PDF（PyMuPDF）；PDF 逐页提取、跳过空白页并添加页码标记，其他类型抛 `ValueError`。
+- **文本切分**：`app/rag/text_splitter.py` 的 `split_text()` 按 500 字符窗口、100 字符重叠滑动切分，并校验 `chunk_size` / `overlap` 参数。
+- **向量化**：`app/rag/embedding.py` 使用 `BAAI/bge-small-zh-v1.5`，输出 512 维归一化向量；`get_embedding_model()` 用 `lru_cache` 复用模型，CUDA 可用时用 GPU；`embed_texts()` 与 `embed_query()` 分别处理文档和问题。
+- **向量库**：`app/rag/vector_store.py` 使用 Chroma `PersistentClient`（`data/chroma`），集合 `knowledge_base` 采用余弦距离；`add_documents()` 以 `{document_id}_{index}` 为 ID `upsert`，元数据记录 `source` / `document_id` / `chunk_index`；`search_documents()` 返回内容、元数据与距离。
+- **入库服务**：`app/rag/rag_service.py` 的 `ingest_document()` 串联解析、切分、内容 SHA-256 前 16 位文档 ID 与写库；相同内容重复上传覆盖同一批向量。
+- **检索增强问答**：`rag_answer()` 先检索 top_k，按 `[资料N]` 拼接参考资料，配合 `RAG_SYSTEM_PROMPT`（依据资料、不编造、资料不足时说明并标注来源）调用 `generate_answer()`，返回 `answer` 与 `sources`。
+- **接口**：`app/api/rag.py` 新增 `POST /rag/ingest`（PDF / TXT，≤10MB，保存到 `data/documents`）与 `POST /rag/query`（`question` 1–4000，`top_k` 1–10）；业务错误统一收敛为 400 / 413 / 500（请求体校验仍由 Pydantic 返回 422），未复用 `/ai/*` 的 502–504 映射。
+- **测试**：新增 `test_document_loader.py`、`test_text_splitter.py`、`test_embedding.py`、`test_vector_store.py`、`test_rag_ingest.py`；其中 `test_rag_ingest.py` 用临时文件测试入库流程，并 monkeypatch 向量写入，不依赖 `data/documents` 且不污染知识库。
+- **忽略规则**：`.gitignore` 新增 `data/documents/` 与 `data/chroma/`。
+
 ## 更新依赖
 
 新增第三方库后，重新导出依赖清单：
@@ -928,4 +1049,6 @@ pytest tests/test_auth.py -v
 pip freeze > requirements.txt
 ```
 
-> **提示**：Windows PowerShell 的重定向默认生成 UTF-16 编码的文件，Git 会把它当成二进制文件，diff 不可读，部分工具也可能读取异常。可改用 `pip freeze | Out-File -Encoding utf8 requirements.txt`。当前仓库中的 `requirements.txt` 已是 UTF-8，重新导出时请保持该编码。
+> **提示**：Windows PowerShell 5.1 的 `>` 重定向与 `Out-File` 默认生成 UTF-16 LE 编码的文件，Git 会把它当成二进制文件，diff 不可读，部分工具也可能读取异常。建议在 Git Bash / CMD 中执行 `pip freeze > requirements.txt` 得到 UTF-8（无 BOM），或在 PowerShell 7 中使用 `pip freeze | Out-File -Encoding utf8NoBOM requirements.txt`；PowerShell 5.1 的 `-Encoding utf8` 会带 BOM。当前仓库中的 `requirements.txt` 已转为 UTF-8（无 BOM），重新导出时请保持该编码。
+
+> **注意**：当前依赖清单固定的是 CUDA 12.4 版本的 `torch` / `torchvision` / `torchaudio`（`+cu124`）。Windows / Linux 的 NVIDIA 环境可直接安装；无 GPU 的机器也能运行（回退 CPU），但安装包体积很大；macOS 的 PyPI 没有该本地版本，需要手动安装对应平台的 torch 后再安装其余依赖。

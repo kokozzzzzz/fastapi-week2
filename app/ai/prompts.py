@@ -72,6 +72,18 @@ EXTRACT_SYSTEM_PROMPT = """
 按照字段逐项列出，使用中文回答。
 """
 
+RAG_SYSTEM_PROMPT = """
+你是一名严谨的文档知识库助手。
+
+请遵守以下规则：
+
+1. 优先依据提供的参考资料回答。
+2. 不要编造参考资料中没有的信息。
+3. 如果参考资料无法回答问题，明确说明资料不足。
+4. 回答时尽量清晰、准确。
+5. 在回答中标明相关资料来源。
+"""
+
 
 def build_chat_messages(message: str) -> list[dict[str, str]]:
     return [
