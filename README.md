@@ -1,6 +1,6 @@
 # FastAPI Week 2
 
-一个用于系统学习 FastAPI 的后端练习项目。项目从基础路由开始，逐步覆盖 Pydantic 数据校验、分层架构、MySQL 持久化、JWT 用户认证、文件上传、外部 API 调用、pytest 接口测试、Redis 缓存、Docker 容器化与 Docker Compose 编排，以及基于 DeepSeek 的 AI 问答、文本总结与信息提取接口（提示词模板化，支持少样本，问答支持 SSE 流式输出）；并在其之上实现多轮会话持久化、上下文管理与用户会话隔离，以及 RAG 知识库（文档解析、向量化、语义检索与检索增强问答），最终形成一个结构清晰、可运行、可测试的 FastAPI 应用。
+一个用于系统学习 FastAPI 的后端练习项目。项目从基础路由开始，逐步覆盖 Pydantic 数据校验、分层架构、MySQL 持久化、JWT 用户认证、文件上传、外部 API 调用、pytest 接口测试、Redis 缓存、Docker 容器化与 Docker Compose 编排，以及基于 DeepSeek 的 AI 问答、文本总结与信息提取接口（提示词模板化，支持少样本，问答支持 SSE 流式输出）；并在其之上实现多轮会话持久化、上下文管理与用户会话隔离、RAG 知识库（文档解析、向量化、语义检索与检索增强问答），以及基于 Function Calling 的 AI Agent（计算器与知识库检索工具，支持多步工具调用），最终形成一个结构清晰、可运行、可测试的 FastAPI 应用。
 
 - 主应用入口：`app/main.py`
 - 交互式接口文档：<http://127.0.0.1:8000/docs>
@@ -37,8 +37,9 @@
 - **流式问答（SSE）**：`POST /ai/chat/stream` 通过 Server-Sent Events 逐段推送回答，`delta` 事件携带增量文本，正常结束发送 `done`，异常发送 `error`；客户端断开后停止生成。
 - **多轮会话**：会话与消息持久化到 MySQL（`conversations` / `chat_messages`）；支持创建会话、会话列表与历史消息恢复；会话内对话自动拼接最近历史作为上下文，Redis 缓存每个会话最近 20 条消息（key 为 `chat:conversation:{id}`，TTL 24 小时），缓存缺失时从 MySQL 回填；所有会话接口都按当前用户校验归属，越权访问统一返回 404。
 - **RAG 知识库**：`POST /rag/ingest` 上传 `.pdf` / `.txt`（最大 10MB），解析后按 500 字符、100 字符重叠切分，用 bge-small-zh-v1.5 向量化（512 维）写入本地 ChromaDB（余弦距离）；`POST /rag/query` 语义检索最相关的 top_k（默认 3）个片段，拼入参考资料后交给 DeepSeek 作答，返回答案与带来源、距离的引用片段；文档 ID 由内容 SHA-256 前 16 位生成，重复上传相同内容不会产生重复向量。
+- **AI Agent（工具调用）**：`POST /ai/agent/chat` 基于 DeepSeek Function Calling，由模型自主决定是否调用工具：`calculator`（基于 AST 的安全数学计算）与 `search_knowledge_base`（检索 RAG 知识库 top 3 片段）；单次请求最多 5 轮工具调用，无需工具时直接回答。
 - **基础设施**：健康检查、请求耗时中间件（响应头 `X-Process-Time`）、CORS（允许 Vite 开发服务器跨域）。
-- **自动化测试**：pytest + TestClient，使用独立测试数据库，覆盖认证、用户、文件上传、健康检查与提示词消息构造。
+- **自动化测试**：pytest + TestClient，使用独立测试数据库，覆盖认证、用户、文件上传、健康检查、提示词消息构造与计算器工具。
 
 ## 目录结构
 
@@ -47,11 +48,12 @@ FastAPI-week2/
 ├── app/                          # 主应用
 │   ├── main.py                   # 应用入口：创建 FastAPI 实例、注册中间件 / CORS / 路由、自动建表
 │   ├── ai/                       # 大模型接入层
-│   │   ├── client.py             # AsyncOpenAI 客户端（lru_cache 复用）、generate_answer() 与 stream_answer()
+│   │   ├── client.py             # 模块级 AsyncOpenAI client（lru_cache 复用）、generate_answer() 与 stream_answer()
 │   │   ├── prompts.py            # 系统提示词与消息构造：chat / summary / extract（含少样本）/ rag
 │   │   ├── prompt_experiment.py  # temperature 对比实验脚本（独立运行，不参与应用）
 │   │   └── llm_test.py           # DeepSeek 同步调用练习脚本（独立运行，不参与应用）
 │   ├── api/                      # 路由层：只处理 HTTP 请求与响应
+│   │   ├── agent.py              # /ai/agent Agent 对话（工具调用）
 │   │   ├── ai.py                 # /ai 问答、文本总结、信息提取与 SSE 流式问答
 │   │   ├── auth.py               # /auth 注册、登录、当前用户
 │   │   ├── cache.py              # /cache 缓存读写与 Cache-Aside 演示
@@ -83,22 +85,32 @@ FastAPI-week2/
 │   │   ├── vector_store.py       # ChromaDB 持久化集合 knowledge_base（余弦空间）
 │   │   └── rag_service.py        # 文档入库、语义检索、拼接参考资料并调用大模型
 │   ├── schemas/
+│   │   ├── agent.py              # AgentRequest / AgentResponse
 │   │   ├── ai.py                 # ChatRequest / ChatResponse / TextRequest / ExtractRequest，以及会话与消息模型
 │   │   ├── auth.py               # 登录 / Token 响应模型
 │   │   ├── rag.py                # RAGQueryRequest / RAGQueryResponse
 │   │   └── user.py               # UserCreate / UserUpdate / UserResponse
-│   └── services/                 # 业务逻辑层
-│       ├── ai_service.py         # AI 业务：构造消息并调用大模型（chat / stream chat / summarize / extract）
-│       ├── auth_service.py       # 注册与登录校验
-│       ├── context_service.py    # 会话上下文组装：Redis 优先、MySQL 回填、字符预算裁剪
-│       ├── conversation_chat_service.py  # 会话内对话：拼接上下文、流式生成、落库与写缓存
-│       ├── conversation_service.py       # 会话与消息的数据库读写
-│       └── user_service.py       # 用户增删改查
+│   ├── services/                 # 业务逻辑层
+│   │   ├── agent_service.py      # Agent 循环：工具调用、结果回传与最多 5 轮迭代
+│   │   ├── ai_service.py         # AI 业务：构造消息并调用大模型（chat / stream chat / summarize / extract）
+│   │   ├── auth_service.py       # 注册与登录校验
+│   │   ├── context_service.py    # 会话上下文组装：Redis 优先、MySQL 回填、字符预算裁剪
+│   │   ├── conversation_agent_service.py  # 会话内 Agent：读取历史、调用 run_agent、保存消息（未暴露 HTTP 接口）
+│   │   ├── conversation_chat_service.py  # 会话内对话：拼接上下文、流式生成、落库与写缓存
+│   │   ├── conversation_service.py       # 会话与消息的数据库读写
+│   │   └── user_service.py       # 用户增删改查
+│   └── tools/                    # Agent 工具
+│       ├── calculator.py         # 基于 AST 的安全数学计算
+│       ├── knowledge_tool.py     # 检索 RAG 知识库 top 3 片段
+│       └── registry.py           # 工具 JSON Schema（TOOLS）与函数映射（TOOL_FUNCTIONS）
 │
 ├── tests/                        # pytest 自动化测试
 │   ├── conftest.py               # 测试数据库、TestClient、auth_headers fixture
+│   ├── test_agent.py             # Agent 工具调用手动脚本（非 pytest 用例）
 │   ├── test_ai_prompts.py        # 提示词消息构造测试（不调用真实模型）
 │   ├── test_auth.py              # 注册 / 登录 / 当前用户测试
+│   ├── test_calculator.py        # 计算器正常表达式与非法输入
+│   ├── test_conversation_agent.py # 会话内 Agent 手动脚本（需 MySQL 与真实模型）
 │   ├── test_document_loader.py   # TXT / PDF 解析（依赖 data/documents 下的本地文件）
 │   ├── test_embedding.py         # 批量 / 单条向量化与 512 维向量长度
 │   ├── test_files.py             # 文件上传测试
@@ -229,7 +241,7 @@ LLM_TIMEOUT=60
 | `REDIS_PORT` | 否 | Redis 端口，默认 `6379` |
 | `REDIS_DB` | 否 | Redis 逻辑数据库编号，默认 `0` |
 | `USER_CACHE_TTL` | 否 | 用户详情缓存过期时间（秒），默认 `60` |
-| `DEEPSEEK_API_KEY` | 调用 `/ai/chat` 时必填 | DeepSeek API Key。留空不影响应用启动，但调用 AI 接口会返回 503 |
+| `DEEPSEEK_API_KEY` | 是 | DeepSeek API Key。`app/ai/client.py` 在模块导入时就创建客户端，缺失或为空会让应用启动失败 |
 | `LLM_BASE_URL` | 否 | OpenAI 兼容接口地址，默认 `https://api.deepseek.com` |
 | `LLM_MODEL` | 否 | 调用的模型名称，默认 `deepseek-flash` |
 | `LLM_TIMEOUT` | 否 | 调用大模型的超时时间（秒），默认 `60`；超时返回 504 |
@@ -333,7 +345,7 @@ redis_client = redis.Redis(
 
 ### 1. 配置
 
-在 `.env` 中填写 `DEEPSEEK_API_KEY`（调用 AI 接口时必填），其余变量有默认值，可按需覆盖：
+在 `.env` 中填写 `DEEPSEEK_API_KEY`（必填，缺失会导致应用无法启动），其余变量有默认值，可按需覆盖：
 
 ```env
 DEEPSEEK_API_KEY=sk-...
@@ -342,7 +354,7 @@ LLM_MODEL=deepseek-flash
 LLM_TIMEOUT=60
 ```
 
-`DEEPSEEK_API_KEY` 为空时应用仍能正常启动，调用 `POST /ai/chat` 会返回 503。
+> **注意**：`app/ai/client.py` 在模块导入时执行 `client = get_llm_client()`，`DEEPSEEK_API_KEY` 缺失或为空会直接抛出 `RuntimeError`，应用和 pytest 都无法启动（此前「留空仍可启动、调用时返回 503」的行为已不再成立）。
 
 ### 2. 实现结构
 
@@ -392,7 +404,7 @@ data: {"type":"done"}
 ```
 
 - 每段输出前都会检查 `request.is_disconnected()`，客户端断开后停止生成；此时不会发送 `done`。
-- 流式接口的模型异常（限流、超时、连接失败、服务端错误、未配置 `DEEPSEEK_API_KEY`）不会返回 502 / 503 / 504——响应头在开始推送时已发出，HTTP 状态固定为 200，错误只体现在 `error` 事件里。请求体校验失败仍会在开始推送前返回 422。
+- 流式接口的模型异常（限流、超时、连接失败、服务端错误）不会返回 502 / 503 / 504——响应头在开始推送时已发出，HTTP 状态固定为 200，错误只体现在 `error` 事件里。请求体校验失败仍会在开始推送前返回 422。
 - 流式问答使用模型默认 temperature，并关闭 DeepSeek 的 thinking 模式。
 - 浏览器原生 `EventSource` 只支持 GET，请求该 POST 接口需使用 `fetch()` 读取响应流。
 
@@ -402,7 +414,7 @@ data: {"type":"done"}
 | --- | --- |
 | 422 | 请求文本为空、只有空白或超过长度限制 |
 | 502 | API Key 认证失败、无法连接大模型服务、大模型返回错误状态码 |
-| 503 | 未配置 `DEEPSEEK_API_KEY`、模型返回空回答，或请求受限 / 账户额度不足 |
+| 503 | 模型返回空回答，或请求受限 / 账户额度不足 |
 | 504 | 请求大模型超时（默认 60 秒） |
 
 > **注意**：上表适用于 `/ai/chat`、`/ai/summarize`、`/ai/extract`。`/ai/chat/stream` 在响应开始后无法再修改状态码，模型异常统一以 `error` 事件发送。
@@ -503,7 +515,7 @@ Redis key 与 MySQL 查询条件都带 `conversation_id`，不同会话的上下
 
 ### 4. 配置与依赖
 
-- RAG 没有新增环境变量；入库不调用大模型，只有 `/rag/query` 需要 `DEEPSEEK_API_KEY`（配置方式同 `/ai/*`）。
+- RAG 没有新增环境变量；入库不调用大模型，只有 `/rag/query` 会请求大模型（`DEEPSEEK_API_KEY` 的配置与启动要求见上文“AI 能力”）。
 - 首次调用向量化会从 HuggingFace 下载 `BAAI/bge-small-zh-v1.5`（需要网络），之后模型常驻进程内存。
 - `requirements.txt` 中的 torch 固定为 CUDA 12.4 的 wheel（`torch==2.6.0+cu124`），Windows / Linux 的 NVIDIA 环境可直接安装；纯 CPU 或 macOS 环境需要自行安装对应平台的 torch 版本，否则 `pip install -r requirements.txt` 会失败。
 - Chroma 数据保存在 `data/chroma/`，上传的原始文档保存在 `data/documents/`，两者都已加入 `.gitignore`；删除 `data/chroma/` 目录即可清空知识库。
@@ -515,7 +527,7 @@ Redis key 与 MySQL 查询条件都带 `conversation_id`，不同会话的上下
 | 400 | 文件扩展名不是 `.pdf` / `.txt`，或文件内容为空 |
 | 413 | 上传文件超过 10MB |
 | 422 | `question` 为空 / 超过 4000 字符，或 `top_k` 不在 1–10 |
-| 500 | 文档解析、切分、向量化或写入 Chroma 失败，统一返回 `{"detail": "文档处理失败"}`；问答过程中任意异常（含未配置 `DEEPSEEK_API_KEY`、超时、知识库为空），统一返回 `{"detail": "知识库问答失败"}` |
+| 500 | 文档解析、切分、向量化或写入 Chroma 失败，统一返回 `{"detail": "文档处理失败"}`；问答过程中任意异常（超时、知识库为空等），统一返回 `{"detail": "知识库问答失败"}` |
 
 > **注意**：`/rag/*` 没有复用 `/ai/*` 的 502 / 503 / 504 细分错误映射，模型层异常一律表现为 500。
 
@@ -527,6 +539,50 @@ Redis key 与 MySQL 查询条件都带 `conversation_id`，不同会话的上下
 > - 知识库为空时 `n_results` 为 0，Chroma 会抛异常，`/rag/query` 返回 500。
 > - 相同内容重复上传会命中同一批向量 ID（覆盖而非新增），但每次都会在 `data/documents/` 多保存一份文件，`source` 元数据也会更新为最新一次的文件名；旧文件不会自动清理。
 > - 切分方式为固定字符窗口，可能从句子中间截断，也未针对中文标点做优化。
+
+## AI Agent（工具调用）
+
+### 1. 工作流程
+
+`POST /ai/agent/chat` 把用户问题与工具定义一起交给 DeepSeek，由模型自主决定是否调用工具，`run_agent()` 的循环如下：
+
+1. 组装 messages：`AGENT_SYSTEM_PROMPT` + 用户问题（`run_agent()` 支持传入历史消息，但 HTTP 接口不传）；
+2. 携带 `tools=TOOLS`、`tool_choice="auto"` 调用模型；
+3. 模型不返回 `tool_calls` 时，直接返回文本回答；
+4. 模型要求调用工具时，把 assistant 消息（含 `tool_calls`）追加进 messages，逐个执行工具，并以 `role="tool"` + `tool_call_id` 把结果交还模型；
+5. 重复以上过程，最多 **5 轮**；仍要求调用工具时返回「工具调用次数超过限制，请简化问题后重试。」
+
+工具执行抛出的异常（包括未知工具名）会被捕获并作为字符串结果交还模型，不会中断循环。Agent 直接调用 `client.chat.completions.create()`，未设置 temperature，也未关闭 thinking 模式，行为以 DeepSeek 默认值为准。
+
+### 2. 工具
+
+| 工具 | 实现 | 说明 |
+| --- | --- | --- |
+| `calculator` | `app/tools/calculator.py` | 用 `ast.parse(..., mode="eval")` 递归求值，只允许数字与 `+ - * / % **`、一元正负号，拒绝函数调用、变量名等语法；表达式超过 2000 字符、指数绝对值大于 50、结果绝对值超过 1e100 或除零时返回 `计算失败：...`，不抛异常 |
+| `search_knowledge_base` | `app/tools/knowledge_tool.py` | 复用 RAG 的 `retrieve_context()` 检索 top 3 片段，按 `[资料N]` + 来源 + 内容拼接；知识库中没有结果时返回「知识库中没有找到相关资料。」 |
+
+`app/tools/registry.py` 维护 `TOOLS`（OpenAI tools JSON Schema）与 `TOOL_FUNCTIONS`（工具名 → 函数）；新增工具需要同时更新这两处。
+
+### 3. 接口
+
+| Endpoint | 请求体 | 说明 |
+| --- | --- | --- |
+| `POST /ai/agent/chat` | `{"message": "..."}` | `message` 1–4000 字符；返回 `{"answer": "..."}` |
+
+- 不需要登录，也不做流式输出，一次性返回最终回答。
+- 接口内任意异常（模型调用失败、工具执行异常等）统一返回 **500** `{"detail": "Agent执行失败"}`；请求体校验失败仍返回 422。
+- `AgentRequest` 未去除首尾空白，纯空白 `message` 也能通过校验。
+
+### 4. 会话内 Agent（仅服务层，未暴露接口）
+
+`app/services/conversation_agent_service.py` 的 `chat_with_agent(db, conversation_id, user_message)` 已实现带持久化的多轮 Agent：读取该会话最近 20 条消息作为历史 → 调用 `run_agent()` → 把本轮提问与最终回答写入 `chat_messages`。目前没有对应的 HTTP 路由，只能由脚本或服务层直接调用。
+
+> **已知限制**：
+>
+> - Agent 接口无鉴权、无持久化，每次请求都是全新对话；多轮 Agent 只能通过服务层调用，且 `chat_with_agent()` 不做会话归属校验。
+> - 工具在 `async` 函数中同步执行，`search_knowledge_base` 的向量检索会阻塞事件循环。
+> - `calculator` 只支持四则运算、取模与幂运算，不支持百分比、数学函数（sin 等）或单位换算。
+> - 知识库检索固定 `top_k=3`，不随问题调整。
 
 ## 运行方式
 
@@ -683,6 +739,7 @@ Authorization: Bearer <access_token>
 | GET | `/ai/conversations` | 当前用户的会话列表 | 是 |
 | GET | `/ai/conversations/{conversation_id}/messages` | 会话历史消息 | 是 |
 | POST | `/ai/conversations/{conversation_id}/chat/stream` | 会话内流式对话（SSE） | 是 |
+| POST | `/ai/agent/chat` | AI Agent 对话（工具调用） | 否 |
 | POST | `/rag/ingest` | RAG 文档入库（PDF / TXT） | 否 |
 | POST | `/rag/query` | RAG 知识库问答 | 否 |
 | POST | `/cache/test/{key}` | 写入缓存（TTL 60 秒） | 否 |
@@ -756,6 +813,11 @@ curl -N -X POST http://127.0.0.1:8000/ai/conversations/1/chat/stream \
   -H "Content-Type: application/json" \
   -d '{"message":"我正在学习Python，目前已经掌握基础语法。"}'
 
+# AI Agent：模型可自动调用 calculator / search_knowledge_base
+curl -X POST http://127.0.0.1:8000/ai/agent/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message":"请计算(1250+350)*0.85，然后告诉我知识库里什么是RAG"}'
+
 # RAG 入库：只支持 PDF / TXT，最大 10MB，返回 document_id 与 chunk_count
 curl -X POST http://127.0.0.1:8000/rag/ingest \
   -F "file=@your_document.txt"
@@ -798,9 +860,9 @@ curl http://127.0.0.1:8000/cache/demo
 | 404 | 用户不存在、GitHub 用户不存在、会话不存在或无权访问 |
 | 413 | 上传文件超过 5MB（`/files/`）或 10MB（`/rag/ingest`） |
 | 422 | 请求参数 / 请求体校验失败 |
-| 500 | 访问 `/cache/*` 或 `GET /users/{user_id}` 时 Redis 未启动或连接失败；RAG 文档处理或知识库问答失败 |
+| 500 | 访问 `/cache/*` 或 `GET /users/{user_id}` 时 Redis 未启动或连接失败；RAG 文档处理或知识库问答失败；Agent 接口执行失败 |
 | 502 | 外部 API 请求失败；大模型认证失败、连接失败或返回错误状态码 |
-| 503 | 未配置 `DEEPSEEK_API_KEY`、大模型返回空回答，或请求受限 / 账户额度不足 |
+| 503 | 大模型返回空回答，或请求受限 / 账户额度不足 |
 | 504 | 请求大模型超时 |
 
 ## 测试方式
@@ -821,6 +883,7 @@ pytest tests/test_auth.py -v
 
 - `.env` 中的 `TEST_DATABASE_URL` 必须指向一个**独立的测试数据库**。
 - `GITHUB_TOKEN` 也必须配置：`tests/conftest.py` 会导入 `app.main`，而 `app/api/external.py` 在导入时就要求该变量存在。
+- `DEEPSEEK_API_KEY` 也必须配置：`app/ai/client.py` 在模块导入时创建客户端，为空会让 pytest 在收集阶段直接失败。
 - Redis 必须已启动：`GET /users/{user_id}` 会先读缓存，`test_get_user_not_found` 依赖 Redis 连接。
 - `test_document_loader.py` 的 TXT 用例直接读取 `data/documents/AI学习资料.txt`，缺失会失败；`data/documents/实验3任务书.pdf` 可选，缺失时该用例跳过。`test_rag_ingest.py` 使用 `tmp_path` 临时文件并 monkeypatch 向量写入，不依赖本地文件、不加载模型、不写 Chroma。
 - 首次运行 `test_embedding.py` / `test_vector_store.py` 需要联网下载 `BAAI/bge-small-zh-v1.5`，并加载到内存，耗时明显长于其他用例。
@@ -848,12 +911,15 @@ pytest tests/test_auth.py -v
 | `tests/test_embedding.py` | 批量向量化返回 2 条 512 维向量，单条问题同样为 512 维 |
 | `tests/test_vector_store.py` | 写入 4 条片段后按语义检索 top_k=2 |
 | `tests/test_rag_ingest.py` | 入库流程：临时 TXT 的切分数量、`document_id` 长度、`source` 透传；空文档抛 `ValueError`（拦截向量写入，不加载模型） |
+| `tests/test_calculator.py` | 合法表达式（加减乘除、括号、负数）与非法输入（除零、`__import__` 调用）返回「计算失败」 |
 
 > **提示**：上传测试会在 `uploads/` 目录留下测试文件；该目录已加入 `.gitignore`，不会提交到 Git。
 
 > **提示**：`GET /users/{user_id}` 与 `/cache/*` 依赖真实 Redis；目前没有专门覆盖缓存命中 / 失效的 pytest 用例。
 
-> **提示**：`tests/test_ai_prompts.py` 只测试消息构造，不会调用真实模型；`/ai/*` 接口本身（包括 `/ai/chat/stream` 流式接口）未编写自动化测试，现有 pytest 用例不依赖 `DEEPSEEK_API_KEY`（应用启动不要求该变量）。
+> **提示**：`tests/test_ai_prompts.py` 只测试消息构造，不会调用真实模型；`/ai/*` 接口本身（包括 `/ai/chat/stream` 与 `/ai/agent/chat`）未编写自动化测试。pytest 现在需要非空的 `DEEPSEEK_API_KEY`：导入 `app.main` 时 `app/ai/client.py` 会立即创建客户端。
+
+> **提示**：`tests/test_agent.py` 与 `tests/test_conversation_agent.py` 虽以 `test_` 命名，但实际是 `if __name__ == "__main__"` 手动脚本，pytest 只收集、不执行内部逻辑；需要分别用 `python tests/test_agent.py`、`python tests/test_conversation_agent.py` 运行。两者都会真实调用 DeepSeek，后者还会连接**主数据库**：要求存在 `id=1` 的用户，并会创建会话、向 `chat_messages` 写入数据。`tests/test_calculator.py` 是真正的 pytest 用例，纯函数、不依赖数据库 / Redis / 网络。
 
 > **提示**：多轮会话接口目前没有 pytest 自动化用例，需结合 MySQL 与 Redis 手动验证：创建会话 → 多轮流式对话 → 检查 `chat_messages` 与 `chat:conversation:{id}` 缓存 → 用另一个用户的 token 验证越权返回 404。
 
@@ -1040,6 +1106,17 @@ pytest tests/test_auth.py -v
 - **接口**：`app/api/rag.py` 新增 `POST /rag/ingest`（PDF / TXT，≤10MB，保存到 `data/documents`）与 `POST /rag/query`（`question` 1–4000，`top_k` 1–10）；业务错误统一收敛为 400 / 413 / 500（请求体校验仍由 Pydantic 返回 422），未复用 `/ai/*` 的 502–504 映射。
 - **测试**：新增 `test_document_loader.py`、`test_text_splitter.py`、`test_embedding.py`、`test_vector_store.py`、`test_rag_ingest.py`；其中 `test_rag_ingest.py` 用临时文件测试入库流程，并 monkeypatch 向量写入，不依赖 `data/documents` 且不污染知识库。
 - **忽略规则**：`.gitignore` 新增 `data/documents/` 与 `data/chroma/`。
+
+### Day 17：AI Agent（Function Calling 工具调用）
+
+- **工具注册**：新增 `app/tools/registry.py`，用 `TOOLS` 维护 OpenAI tools JSON Schema（`calculator` / `search_knowledge_base`），`TOOL_FUNCTIONS` 负责工具名到函数的映射。
+- **计算器工具**：`app/tools/calculator.py` 用 `ast.parse(..., mode="eval")` 递归求值，只放行数字与四则、取模、幂、一元正负号；限制表达式长度 2000 字符、指数绝对值不超过 50、结果绝对值不超过 1e100，非法输入返回 `计算失败：...` 字符串。
+- **知识库工具**：`app/tools/knowledge_tool.py` 复用 RAG 的 `retrieve_context()` 检索 top 3 片段，按 `[资料N]` + 来源 + 内容拼接返回。
+- **Agent 循环**：`app/services/agent_service.py` 的 `run_agent()` 携带 `tools` 与 `tool_choice="auto"` 调用模型；模型返回 `tool_calls` 时执行工具、以 `role="tool"` 回传结果，最多迭代 5 轮；不带工具调用的回答直接返回。
+- **客户端调整**：`app/ai/client.py` 新增模块级 `client = get_llm_client()` 供 Agent 直接使用；副作用是 `DEEPSEEK_API_KEY` 从「调用时必填」变为「导入 / 启动时必填」。
+- **接口**：新增 `app/api/agent.py` 的 `POST /ai/agent/chat`（`AgentRequest`，`message` 1–4000），不需要登录；异常统一转换为 500「Agent执行失败」。
+- **会话 Agent**：`app/services/conversation_agent_service.py` 的 `chat_with_agent()` 已实现「读最近 20 条历史 → 调用 Agent → 保存提问与回答」，但未暴露 HTTP 接口。
+- **测试**：`tests/test_calculator.py` 覆盖合法表达式与非法输入（pytest 用例）；`tests/test_agent.py` 与 `tests/test_conversation_agent.py` 为手动脚本，前者验证三类问题（计算 / 知识库 / 闲聊），后者验证带历史的多轮 Agent 与工具调用。
 
 ## 更新依赖
 

@@ -28,6 +28,8 @@ from app.api.conversations import router as conversations_router
 
 from app.api.rag import router as rag_router
 
+from app.api.agent import router as agent_router
+
 
 Base.metadata.create_all(bind=engine)
 
@@ -86,3 +88,6 @@ app.include_router(conversations_router)
 
 # AI RAG问答router
 app.include_router(rag_router)
+
+# 可调用工具的agent router
+app.include_router(agent_router)

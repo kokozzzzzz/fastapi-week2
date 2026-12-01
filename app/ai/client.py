@@ -7,6 +7,9 @@ from app.core.config import setting
 from collections.abc import AsyncIterator
 
 
+
+
+
 @lru_cache(maxsize=1)
 def get_llm_client() -> AsyncOpenAI:
     '''
@@ -26,6 +29,9 @@ def get_llm_client() -> AsyncOpenAI:
         timeout=setting.llm_timeout,
         max_retries=2,
     )
+
+
+client = get_llm_client()
 
 async def generate_answer(
     messages: list[dict[str,str]],
