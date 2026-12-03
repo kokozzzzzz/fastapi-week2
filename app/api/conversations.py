@@ -13,6 +13,7 @@ from app.api.auth import get_current_user
 
 from app.models.user import User
 from app.schemas.ai import (
+    ChatRequest,
     ConversationCreate,
     ConversationResponse,
     MessageResponse,
@@ -21,6 +22,7 @@ from app.schemas.ai import (
 
 from app.models.conversation import Conversation, ChatMessage
 
+from app.services.conversation_agent_service import chat_with_agent
 from app.services.conversation_service import (
     create_conversation,
     get_user_conversations,
@@ -173,6 +175,44 @@ async def conversation_chat_stream(
             },
         )
 
+
+@router.post("/{conversation_id}/agent")
+async def agent_chat(
+    conversation_id: int,
+    data: ChatRequest,
+    db: Session = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    在指定会话中与 Agent 进行对话（支持工具调用）。
+    必须校验当前用户是否有权访问该会话。
+    """
+
+    # 1. 校验归属权（防止水平越权）
+    conversation =db.query(Conversation).filter(
+        Conversation.id == conversation_id,
+        Conversation.user_id == current_user.id
+    ).first()
+
+    if conversation is None:
+        raise HTTPException(
+            status_code=404,
+            detail="会话不存在或无权访问",
+        )
+
+    # 2. 调用 Agent 业务逻辑
+    answer = await chat_with_agent(
+        db=db,
+        redis=redis,
+        conversation_id=conversation_id,
+        user_message=data.message,
+    )
+
+    # 返回结果
+    return {"answer": answer}
+
+    
 
 
 

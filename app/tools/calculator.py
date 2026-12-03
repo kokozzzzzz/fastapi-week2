@@ -71,10 +71,10 @@ def calculator(expression: str) -> str:
     ai调用的计算器函数
     """
 
-    if len(expression) > 2000:
-        raise ValueError("表达式过长")
-
     try:
+        if len(expression) > 200:
+            raise ValueError("表达式过长")
+        
         tree = ast.parse(
             expression,
             mode="eval",

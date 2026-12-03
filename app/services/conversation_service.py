@@ -13,7 +13,7 @@ def create_conversation(
     title: str = "新对话",
 ) -> Conversation:
     """
-    创建会话
+    创建会话，数据库中保存会话本身
     """
 
     conversation = Conversation(
@@ -35,7 +35,7 @@ def save_message(
     content: str,
 ) -> ChatMessage:
     """
-    保存会话信息
+    数据库中保存会话信息
     """
 
     message = ChatMessage(
@@ -57,7 +57,7 @@ def get_recent_messages(
     limit: int = 20,
 ) -> list[ChatMessage]:
     """
-    得到限制内最近的消息
+    在数据库里得到限制内最近的消息
     """
 
     messages = (
