@@ -5,6 +5,11 @@ from app.tools.registry import TOOLS, TOOL_FUNCTIONS
 
 from app.core.config import setting
 
+from app.agent.agent_trace import (
+    AgentStep,
+    AgentTrace,
+)
+
 
 MODEL_NAME = setting.llm_model
 
@@ -37,7 +42,18 @@ AGENT_SYSTEM_PROMPT = """
 async def run_agent(
     user_message: str,
     history: list[dict] | None = None,
+    conversation_id: int | None = None,
+    max_iterations: int = 5,
+    trace: AgentTrace | None = None,
 ) -> str:
+    '''
+    agent调用工具的运行
+    '''
+
+    if trace is None:
+        trace = AgentTrace(
+            conversation_id=conversation_id,
+        )
 
     messages = [
         {
@@ -54,9 +70,10 @@ async def run_agent(
         "content": user_message,
     })
 
-    max_iterations = 5
 
-    for _ in range(max_iterations):
+    for iteration in range(max_iterations):
+
+        print(f"\n[Agent] Step {iteration + 1}")
 
         response = await client.chat.completions.create(
             model=MODEL_NAME,
@@ -70,7 +87,14 @@ async def run_agent(
         # 1. 模型不需要工具，直接返回回答
         if not assistant_message.tool_calls:
 
-            return assistant_message.content or ""
+            answer = assistant_message.content or ""
+
+            trace.finish(answer)
+
+            print("[Agent] 任务完成")
+
+            return answer
+
 
         # 2. 保存模型的工具调用消息
         messages.append(
@@ -90,21 +114,50 @@ async def run_agent(
             print(f"[Agent] 调用工具：{function_name}")
             print(f"[Agent] 工具参数：{arguments}")
 
+
             function = TOOL_FUNCTIONS.get(function_name)
 
             if function is None:
 
                 result = "错误：不存在该工具。"
 
+                success = False
+
             else:
 
                 try:
                     result = function(**arguments)
 
+                    success = not (
+                        function_name == "calculator"
+                        and isinstance(result, str)
+                        and result.startswith("计算失败")
+                    )
+
                     print(f"[Agent] 工具结果：{result}")
 
                 except Exception as exc:
+
                     result = f"工具执行失败：{exc}"
+
+                    success = False
+
+
+            observation = str(result)
+
+            trace.add_step(
+                AgentStep(
+                    step_number=len(trace.steps) + 1,
+                    action=function_name,
+                    arguments=arguments,
+                    observation=observation,
+                    success=success,
+                )
+            )
+
+            print(
+                f"[Agent] Observation: {observation}"
+            )
 
             # 4. 将工具结果交还模型
             messages.append({
@@ -113,6 +166,8 @@ async def run_agent(
                 "content": str(result),
                 "name": function_name,
             })
+
+    trace.fail("超过最大Agent执行轮数")
 
     return "工具调用次数超过限制，请简化问题后重试。"
 
