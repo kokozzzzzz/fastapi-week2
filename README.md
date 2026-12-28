@@ -10,10 +10,11 @@
 
 ### 项目亮点
 
-- **Agent 执行闭环**：模型自主选择工具 → 后端执行 Python 函数 → 工具结果回传模型 → 生成最终回答。
+- **Agent 执行闭环**：模型自主选择工具 → 统一执行器校验并执行 Python 函数 → 工具结果回传模型 → 生成最终回答，全过程记录在 `AgentTrace` 中。
 - **RAG 与工具调用结合**：知识库检索被封装为 Agent 工具，模型可以在同一次对话中按需检索文档。
 - **MySQL + Redis 协同**：消息持久化到 MySQL，近期上下文缓存在 Redis，缓存缺失时自动从 MySQL 回填。
-- **分层架构**：路由、Schema、Service、RAG、Tool 分层，模型调用、上下文管理、文档检索和工具执行相互独立。
+- **分层架构**：路由、Schema、Service、RAG、Agent 基础设施、Tool 分层，模型调用、上下文管理、文档检索、工具注册与执行相互独立。
+- **可扩展的工具系统**：通过 `ToolDefinition` + Pydantic 参数模型注册工具，统一执行器负责参数校验、权限过滤、超时与异常映射，返回结构化 `ToolResult`。
 - **工程化能力**：JWT 认证、pytest 自动化测试、Dockerfile、Docker Compose 一键启动。
 
 项目最初用于系统学习 FastAPI，随后逐步扩展为一个可运行、可测试的 AI 后端应用。当前版本覆盖以下完整链路：
@@ -22,7 +23,7 @@
 2. 调用 DeepSeek 完成普通问答、文本总结、信息提取和 SSE 流式输出。
 3. 将多轮对话写入 MySQL，并用 Redis 缓存最近上下文。
 4. 上传 PDF / TXT 文档，切分、向量化后写入 ChromaDB，支持知识库问答。
-5. 通过 Function Calling 让模型自主调用计算器和知识库检索工具，并将会话历史与 Agent 结合。
+5. 通过 Function Calling 让模型自主调用计算器、知识库检索和当前时间工具，统一执行器负责参数校验、权限控制、超时与错误处理，并记录 Agent 执行轨迹；会话历史可与 Agent 结合。
 
 ## 2. 项目功能
 
@@ -31,7 +32,7 @@
 | 大模型接入 | `POST /ai/chat` 问答、`POST /ai/summarize` 文本总结、`POST /ai/extract` 信息提取（支持少样本）、`POST /ai/chat/stream` SSE 流式问答；统一提示词管理与错误映射 |
 | 多轮对话 | 会话 / 消息持久化到 MySQL；Redis 缓存最近 20 条消息；上下文按 12000 字符预算裁剪；按用户隔离会话，越权返回 404 |
 | RAG 知识库 | PDF / TXT 上传解析；500 字符切分、100 字符重叠；bge-small-zh-v1.5 向量化；ChromaDB 余弦检索；返回答案与引用片段 |
-| Agent 工具调用 | 基于 DeepSeek Function Calling；内置 `calculator` 与 `search_knowledge_base`；最多 5 轮工具调用；支持无状态 Agent 和会话内 Agent |
+| Agent 工具调用 | 基于 DeepSeek Function Calling；工具注册表 + 统一执行器；内置 `calculator`、`search_knowledge_base`、`get_current_time`；Pydantic 参数校验、`allowed_tools` 权限控制、单工具超时、结构化 `ToolResult` 与错误码；`AgentTrace` 记录执行步骤；最多 5 轮工具调用；支持无状态 Agent 和会话内 Agent |
 | 用户与认证 | 注册、登录、当前用户；Argon2 密码哈希；JWT；用户 CRUD 与分页 |
 | 缓存 | Redis 读写 / TTL 演示；用户详情 Cache-Aside（`X-Cache: HIT/MISS`）；更新或删除后失效 |
 | 文件与外部 API | `.txt` / `.md` / `.pdf` 上传（5MB 限制）；GitHub 用户信息查询与错误映射 |
@@ -71,9 +72,11 @@ flowchart LR
     CONV --> REDIS[(Redis)]
 
     AGENT --> LLM["DeepSeek API"]
-    AGENT --> TOOLS["Tool Registry"]
+    AGENT --> EXEC["Tool Executor"]
+    EXEC --> TOOLS["Tool Registry"]
     TOOLS --> CALC["calculator"]
     TOOLS --> SEARCH["search_knowledge_base"]
+    TOOLS --> TIME["get_current_time"]
 
     RAG --> PIPE["文档解析 / 切分"]
     PIPE --> EMB["bge-small-zh-v1.5"]
@@ -89,7 +92,7 @@ flowchart LR
 | 普通问答 | 前端 → `/ai/chat` 或 `/ai/chat/stream` → `ai_service` → DeepSeek → 返回 / SSE |
 | 多轮会话 | 前端 → `/ai/conversations/{id}/chat/stream` → 上下文服务（Redis / MySQL）→ DeepSeek → 消息落库 |
 | 知识库问答 | 前端 → `/rag/ingest` 入库；`/rag/query` → 检索 ChromaDB → 拼接参考资料 → DeepSeek |
-| Agent | 前端 → `/ai/agent/chat` 或 `/ai/conversations/{id}/agent` → 模型选择工具 → 执行工具 → 结果回传模型 |
+| Agent | 前端 → `/ai/agent/chat` 或 `/ai/conversations/{id}/agent` → 模型选择工具 → `execute_tool` 校验并执行 → 结果回传模型（记录 `AgentTrace`） |
 
 ## 5. 项目目录结构
 
@@ -97,6 +100,8 @@ flowchart LR
 FastAPI-week2/
 ├── app/
 │   ├── main.py                     # 应用入口：创建 FastAPI 实例、注册中间件 / CORS / 路由、自动建表
+│   ├── agent/                      # Agent 基础设施
+│   │   └── agent_trace.py          # AgentStep / AgentTrace：记录工具调用步骤、状态与最终回答
 │   ├── ai/                         # 大模型接入层
 │   │   ├── client.py               # AsyncOpenAI 客户端复用、generate_answer()、stream_answer()
 │   │   ├── prompts.py              # chat / summary / extract / rag 系统提示词与消息构造
@@ -136,7 +141,7 @@ FastAPI-week2/
 │   │   └── rag_service.py          # 文档入库、语义检索、拼接参考资料并调用大模型
 │   ├── schemas/                    # Pydantic 请求 / 响应模型
 │   ├── services/                   # 业务逻辑层
-│   │   ├── agent_service.py        # Agent 循环：工具调用、结果回传、最多 5 轮
+│   │   ├── agent_service.py        # Agent 循环：工具调用、结果回传、trace 记录、最多 5 轮
 │   │   ├── ai_service.py           # chat / stream / summarize / extract 业务
 │   │   ├── auth_service.py         # 注册与登录校验
 │   │   ├── context_service.py      # 会话上下文组装：Redis 优先、MySQL 回填、字符预算裁剪
@@ -145,14 +150,20 @@ FastAPI-week2/
 │   │   ├── conversation_service.py # 会话与消息的数据库读写
 │   │   └── user_service.py         # 用户增删改查
 │   └── tools/                      # Agent 工具
+│       ├── base.py                 # ToolDefinition（工具定义）与 ToolResult（统一返回结果）
 │       ├── calculator.py           # 基于 AST 的安全数学计算
+│       ├── executor.py             # 统一执行器：参数校验、权限、超时与异常映射
 │       ├── knowledge_tool.py       # 检索知识库 top 3 片段
-│       └── registry.py             # 工具 JSON Schema 与函数映射
+│       ├── registry.py             # 工具注册表、register_tool 与 tools Schema 生成
+│       ├── schemas.py              # 工具参数 Pydantic 模型（严格校验）
+│       └── time_tool.py            # 按指定时区返回当前 ISO 8601 时间
 │
 ├── tests/                          # pytest 自动化测试
 │   ├── conftest.py                 # 测试数据库、TestClient、auth_headers fixture
 │   ├── test_agent.py               # Agent 工具调用（mock 大模型）
+│   ├── test_agent_loop.py          # 手动联调脚本：多场景 Agent 调用（调用真实模型）
 │   ├── test_agent_robust.py        # Agent 边界：闲聊、工具异常、循环上限、模型异常
+│   ├── test_agent_trace.py         # AgentTrace / AgentStep 记录与状态切换
 │   ├── test_conversation_agent.py  # 计算器安全边界与模型超时
 │   ├── test_conversations.py       # 会话越权访问返回 404
 │   ├── test_ai_prompts.py          # 提示词消息构造（不调用真实模型）
@@ -163,7 +174,10 @@ FastAPI-week2/
 │   ├── test_files.py               # 文件上传
 │   ├── test_health.py              # 健康检查
 │   ├── test_rag_ingest.py          # 入库流程（临时文件 + monkeypatch 向量写入）
+│   ├── test_react_agent.py         # 手动联调脚本：真实模型下的 Agent 多场景验证
 │   ├── test_text_splitter.py       # 固定长度切分与重叠
+│   ├── test_tool_executor.py       # 统一执行器：参数校验、权限、超时、异常映射
+│   ├── test_tool_registry.py       # 工具注册、Schema 生成与 allowed_tools 过滤
 │   ├── test_users.py               # 用户接口认证与查询
 │   └── test_vector_store.py        # Chroma 写入与语义检索
 │
@@ -478,7 +492,7 @@ curl -N -X POST http://127.0.0.1:8000/ai/conversations/1/chat/stream \
   -H "Content-Type: application/json" \
   -d '{"message":"我正在学习 Python，目前已经掌握基础语法。"}'
 
-# 会话内 Agent：模型可调用 calculator / search_knowledge_base
+# 会话内 Agent：模型可调用 calculator / search_knowledge_base / get_current_time
 curl -X POST http://127.0.0.1:8000/ai/conversations/1/agent \
   -H "Authorization: Bearer <access_token>" \
   -H "Content-Type: application/json" \
@@ -619,46 +633,96 @@ data: {"type":"done"}
 
 ### 9.4 Agent 工具调用
 
-**工具注册**
+**工具定义与注册**
 
-`app/tools/registry.py` 维护两处映射：
+`app/tools/base.py` 定义两个数据结构：
 
-- `TOOLS`：OpenAI tools JSON Schema，供模型选择工具；
-- `TOOL_FUNCTIONS`：工具名 → Python 函数。
+- `ToolDefinition`（frozen dataclass）：`name`、`description`、`args_schema`（Pydantic 参数模型）、`function`（可调用对象）、`timeout`（秒，默认 10）。
+- `ToolResult`（Pydantic 模型）：统一返回结构，包含 `tool_name` / `success` / `data` / `error` / `error_code` / `duration_ms`。
 
-| 工具 | 实现 | 行为 |
+`app/tools/registry.py` 维护 `TOOL_REGISTRY: dict[str, ToolDefinition]`，模块加载时通过 `register_tool()` 注册内置工具，重复注册会抛出 `ValueError`。`get_tool_schemas(allowed_tools=None)` 由各工具的 `args_schema.model_json_schema()` 动态生成 OpenAI tools JSON Schema，并按 `allowed_tools` 过滤。为兼容旧代码保留 `TOOLS`（全部工具 Schema）与 `TOOL_FUNCTIONS`（其中 `calculator` 指向返回错误字符串的旧版函数）。
+
+**参数模型**
+
+`app/tools/schemas.py` 中的参数模型统一继承 `ToolArgs`，配置 `extra="forbid"`（拒绝未定义参数）、`strict=True`（严格类型）、`str_strip_whitespace=True`（去除首尾空白）：
+
+| 参数模型 | 字段 | 约束 |
 | --- | --- | --- |
-| `calculator` | `app/tools/calculator.py` | 用 `ast.parse(..., mode="eval")` 递归求值，只允许数字与 `+ - * / % **`、一元正负号，拒绝函数调用、变量名等语法；表达式超过 200 字符、指数绝对值大于 50、结果绝对值超过 1e100 或除零时返回 `计算失败：...`，不抛异常 |
-| `search_knowledge_base` | `app/tools/knowledge_tool.py` | 复用 RAG 的 `retrieve_context()` 检索 top 3 片段，按 `[资料N]` + 来源 + 内容拼接；知识库没有结果时返回「知识库中没有找到相关资料。」 |
+| `CalculatorArgs` | `expression` | 字符串，1–200 字符 |
+| `KnowledgeSearchArgs` | `query` | 字符串，1–500 字符 |
+| `TimeArgs` | `timezone` | 枚举 `Asia/Shanghai`（默认）、`Asia/Tokyo`、`America/New_York`、`UTC` |
+
+**内置工具**
+
+| 工具 | 实现 | 超时 | 行为 |
+| --- | --- | --- | --- |
+| `calculator` | `calculate_or_raise()`（`app/tools/calculator.py`） | 3s | 用 `ast.parse(..., mode="eval")` 递归求值，只允许数字与 `+ - * / % **`、一元正负号，拒绝函数调用、变量名等语法；表达式超过 200 字符、指数绝对值大于 50、结果绝对值超过 1e100 时抛 `ValueError`，除零抛 `ZeroDivisionError`，由执行器统一映射错误。旧版 `calculator()` 捕获异常并返回 `计算失败：...` |
+| `search_knowledge_base` | `app/tools/knowledge_tool.py` | 30s | 复用 RAG 的 `retrieve_context()` 检索 top 3 片段，按 `[资料N]` + 来源 + 内容拼接；知识库没有结果时返回「知识库中没有找到相关资料。」 |
+| `get_current_time` | `app/tools/time_tool.py` | 3s | 用 `zoneinfo.ZoneInfo` 获取指定时区的当前时间，返回带时区偏移的 ISO 8601 字符串（秒级精度），默认 `Asia/Shanghai` |
+
+**统一执行器 `execute_tool()`**
+
+`app/tools/executor.py` 的 `execute_tool(tool_name, raw_arguments, *, allowed_tools=None)` 始终返回 `ToolResult`，不向上抛异常：
+
+1. 在 `TOOL_REGISTRY` 中查找工具，不存在返回 `UNKNOWN_TOOL`；
+2. 传入 `allowed_tools` 且工具不在其中，返回 `PERMISSION_DENIED`；
+3. 原始参数不是字符串或长度超过 5000 字符，返回 `INVALID_ARGUMENTS`；
+4. 用 `args_schema.model_validate_json()` 解析并校验参数，失败返回 `INVALID_ARGUMENTS`；
+5. 在 `asyncio.timeout(tool.timeout)` 内执行：协程函数直接 `await`，同步函数通过 `asyncio.to_thread()` 放入线程池，不阻塞事件循环；
+6. 计算耗时，返回带 `duration_ms`（毫秒，保留两位小数）的 `ToolResult`。
+
+错误映射：
+
+| error_code | 触发条件 | error |
+| --- | --- | --- |
+| `UNKNOWN_TOOL` | 工具未注册 | 工具不存在 |
+| `PERMISSION_DENIED` | 工具不在 `allowed_tools` 中 | 当前用户无权使用该工具 |
+| `INVALID_ARGUMENTS` | 参数非字符串 / 超长 / 非法 JSON / 校验失败 | 参数格式错误或不符合要求 |
+| `TIMEOUT` | 超过 `tool.timeout` | 工具执行超时 |
+| `EXECUTION_ERROR` | 除零（除数不能为零）、`ValueError` / `SyntaxError` / `OverflowError`，或其他异常（记录日志） | 对应错误说明 |
 
 **Agent 循环**
 
-`app/services/agent_service.py` 的 `run_agent()`：
+`app/services/agent_service.py` 的 `run_agent(user_message, history=None, conversation_id=None, max_iterations=5, trace=None, allowed_tools=None)`：
 
-1. 组装 messages：`AGENT_SYSTEM_PROMPT` + 可选历史 + 用户问题；
-2. 携带 `tools=TOOLS`、`tool_choice="auto"` 调用模型；
-3. 模型不返回 `tool_calls` 时，直接返回文本回答；
-4. 模型要求调用工具时，把 assistant 消息（含 `tool_calls`）追加进 messages，逐个执行工具，并以 `role="tool"` + `tool_call_id` 把结果交还模型；
-5. 重复以上过程，最多 **5 轮**；仍要求调用工具时返回「工具调用次数超过限制，请简化问题后重试。」。
+1. 组装 messages：`AGENT_SYSTEM_PROMPT` + 可选历史 + 用户问题；系统提示词列出三个工具及使用规则（精确计算用 `calculator`、查知识库用 `search_knowledge_base`、查当前日期时间用 `get_current_time`、工具失败不得伪造结果等）；
+2. 由 `get_tool_schemas(allowed_tools)` 生成可用工具：有可用工具时携带 `tools` 与 `tool_choice="auto"` 调用模型；`allowed_tools` 为空集合时不传 tools，模型只能直接回答；
+3. 模型不返回 `tool_calls` 时直接返回文本回答，并调用 `trace.finish(answer)`；
+4. 模型要求调用工具时，追加 assistant 消息（含 `tool_calls`），逐个调用 `execute_tool()`：成功时观察值为 `str(result.data)`，失败时为 `工具执行失败[{error_code}]：{error}`，以 `role="tool"` + `tool_call_id` 把结果交还模型；
+5. 每次工具调用记录为 `AgentStep`（序号、工具名、解析后的参数、观察值、是否成功），并用 `print` 输出 Step / Action / Success / Duration / Error 日志；
+6. 重复以上过程，最多 **5 轮**；仍要求调用工具时调用 `trace.fail("超过最大Agent执行轮数")`，并返回「工具调用次数超过限制，请简化问题后重试。」。
 
-工具执行抛出的异常（包括未知工具名）会被捕获并作为字符串结果交还模型，不会中断循环。
+工具异常（除零、参数错误、未知工具、超时等）都由执行器封装为失败的 `ToolResult` 交还模型，不会中断循环。
 
 ```mermaid
 sequenceDiagram
     participant U as 用户
     participant A as Agent Service
     participant L as DeepSeek
-    participant T as Tool
+    participant E as Tool Executor
+    participant T as 工具函数
 
     U->>A: 用户问题
-    A->>L: messages + tools
-    L-->>A: tool_calls
-    A->>T: 执行工具
-    T-->>A: 工具结果
-    A->>L: 追加 role=tool 消息
-    L-->>A: 最终回答
+    loop 最多 5 轮
+        A->>L: messages + tools（按 allowed_tools 过滤）
+        L-->>A: tool_calls 或最终回答
+        A->>E: execute_tool(name, arguments, allowed_tools)
+        E->>T: 参数校验后执行（超时控制）
+        T-->>E: 结果
+        E-->>A: ToolResult
+        A->>L: 追加 role=tool 消息
+    end
     A-->>U: answer
 ```
+
+**执行追踪 `AgentTrace`**
+
+`app/agent/agent_trace.py` 定义两个 dataclass：
+
+- `AgentStep`：`step_number` / `action` / `arguments` / `observation` / `success`；
+- `AgentTrace`：`conversation_id` / `steps` / `status` / `final_answer` / `error`，提供 `add_step()` / `finish()` / `fail()`。
+
+`status` 取值：`running`（初始）、`completed`（`finish()`）、`failed`（`fail()`）。调用方可以传入自定义 `trace` 读取步骤与结果；未传入时 `run_agent` 内部创建，仅用于记录和日志，目前不对外返回、不持久化。
 
 **两个入口**
 
@@ -716,6 +780,9 @@ pytest tests/test_agent_robust.py -v
 | `tests/test_calculator.py` | 合法表达式（加减乘除、括号、负数）与非法输入（除零、`__import__` 调用） |
 | `tests/test_agent.py` | mock 大模型：第一轮要求调用 `calculator`，第二轮返回最终回答，断言调用次数 |
 | `tests/test_agent_robust.py` | 普通问候不调用工具、工具执行失败兜底、无限工具调用在 5 轮后停止、模型 API 异常向上抛出 |
+| `tests/test_agent_trace.py` | `AgentTrace` 记录步骤，`finish` / `fail` 切换状态 |
+| `tests/test_tool_registry.py` | 内置工具已注册、Schema 生成、重复注册抛 `ValueError`、`allowed_tools` 过滤与空集合 |
+| `tests/test_tool_executor.py` | 执行器：calculator 成功、除零 `EXECUTION_ERROR`、参数化非法参数 `INVALID_ARGUMENTS`、未知工具 `UNKNOWN_TOOL`、`get_current_time` 时区偏移、权限拒绝 `PERMISSION_DENIED`、异步工具、超时 `TIMEOUT` |
 | `tests/test_conversation_agent.py` | 计算器安全边界（超长表达式、超大指数、代码注入）与模型超时异常 |
 | `tests/test_conversations.py` | 访问不存在或无权访问的会话返回 404「会话不存在或无权访问」 |
 | `tests/test_document_loader.py` | TXT 解析结果非空；PDF 解析（文件不存在时跳过） |
@@ -724,7 +791,9 @@ pytest tests/test_agent_robust.py -v
 | `tests/test_vector_store.py` | 写入 4 条片段后按语义检索 top_k=2 |
 | `tests/test_rag_ingest.py` | 入库流程：临时 TXT 的切分数量、`document_id` 长度、`source` 透传；空文档抛 `ValueError`（拦截向量写入，不加载模型） |
 
-> Agent 相关测试通过 `unittest.mock.patch` 替换 `client.chat.completions.create`，不会真实调用 DeepSeek，也不消耗 API 额度。
+> `test_agent.py`、`test_agent_robust.py`、`test_conversation_agent.py` 通过 `unittest.mock.patch` 替换 `client.chat.completions.create`，`test_agent_trace.py`、`test_tool_registry.py`、`test_tool_executor.py` 本地执行，都不会真实调用 DeepSeek，也不消耗 API 额度。
+>
+> `tests/test_agent_loop.py` 与 `tests/test_react_agent.py` 是**手动联调脚本**：文件中没有 `test_*` 用例（pytest 会收集文件但不会执行任何用例），脚本直接调用真实 DeepSeek，需要有效的 `DEEPSEEK_API_KEY`。覆盖普通聊天、单工具调用、多工具组合、除零异常、达到最大轮数、查询北京时间 / 东京时间以及三工具综合任务。在项目根目录运行：`python -m tests.test_react_agent` 或 `python -m tests.test_agent_loop`。
 >
 > `test_vector_store.py` 会向真实的 `data/chroma/` 写入 4 条测试片段（`source=test.txt`、`document_id=test_document`），运行后知识库会残留这些数据；`test_rag_ingest.py` 已拦截向量写入，不会污染知识库。
 >
@@ -761,7 +830,8 @@ pytest tests/test_agent_robust.py -v
 - **Compose 持久化范围有限**：只挂载了 `uploads/`，`data/documents/` 与 `data/chroma/` 未挂载持久化卷，容器重建后运行时新增的知识库数据会丢失。
 - **流式错误语义**：流式响应开始后 HTTP 状态码固定为 200，模型异常只能通过 `error` 事件表达。
 - **依赖安装细节**：`requirements.txt` 当前为 UTF-16 LE 编码，且固定 CUDA 版 torch；CPU / macOS 环境需要额外处理。
-- **Agent 工具同步执行**：工具在 `async` 函数中同步调用，且知识库检索固定 `top_k=3`；`calculator` 只支持四则运算、取模与幂运算，不支持百分比、数学函数或单位换算。
+- **Agent 工具与权限配置**：同步工具通过 `asyncio.to_thread()` 在线程池执行，已配置单工具超时（`calculator` / `get_current_time` 3 秒、`search_knowledge_base` 30 秒）；知识库检索固定 `top_k=3`；`allowed_tools` 只在服务层生效，API 尚未按用户或角色配置工具权限；`get_current_time` 只支持 4 个固定时区；`calculator` 不支持百分比、数学函数或单位换算。
+- **Agent 追踪未持久化**：`AgentTrace` 只保存在内存中，不随接口返回也不写入数据库；步骤日志目前用 `print` 输出到标准输出。
 - **测试环境依赖较重**：运行 pytest 需要 MySQL、Redis、`GITHUB_TOKEN`、`DEEPSEEK_API_KEY` 和本地 RAG 测试文件；尚未配置 CI。
 
 ### 12.2 后续优化方向
@@ -769,8 +839,8 @@ pytest tests/test_agent_robust.py -v
 - **安全与权限**：为 RAG / Agent 接口增加 JWT 或 API Key 鉴权，补充限流与请求配额。
 - **数据库迁移**：接入 Alembic，支持表结构版本化管理。
 - **异步任务**：把文档解析、向量化和入库放入后台任务（如 Arq / Celery），接口先返回任务状态。
-- **Agent 能力**：支持流式工具调用事件、异步工具执行、更多工具（天气、搜索、数据库查询）以及 MCP 工具接入。
+- **Agent 能力**：把 `allowed_tools` 接入接口层的用户 / 角色权限配置，持久化并暴露 `AgentTrace`，支持流式工具调用事件、更多工具（天气、搜索、数据库查询）以及 MCP 工具接入。
 - **RAG 效果**：按标题 / 段落结构切分，增加混合检索与 rerank，支持文档列表、删除和原始文件名溯源。
 - **会话体验**：发送消息时更新 `updated_at`，支持自动生成会话标题、删除会话、重命名会话。
-- **可观测性**：接入结构化日志、请求追踪和指标监控，方便排查模型调用与检索耗时。
+- **可观测性**：把 Agent 的 `print` 步骤日志替换为结构化日志并持久化 `AgentTrace`，接入请求追踪和指标监控，方便排查模型调用与检索耗时。
 - **工程化**：补充 CI（lint + pytest）、镜像体积优化、Compose 持久化 `data/` 目录，并完善前端联调说明。

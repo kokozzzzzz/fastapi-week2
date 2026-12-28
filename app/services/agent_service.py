@@ -1,7 +1,10 @@
 import json
 
 from app.ai.client import client
-from app.tools.registry import TOOLS, TOOL_FUNCTIONS
+# from app.tools.registry import TOOLS, TOOL_FUNCTIONS
+
+from app.tools.registry import get_tool_schemas
+from app.tools.executor import execute_tool
 
 from app.core.config import setting
 
@@ -20,14 +23,22 @@ AGENT_SYSTEM_PROMPT = """
 
 1. calculator：进行数学计算。
 2. search_knowledge_base：搜索用户上传的知识库。
+3. get_current_time：获取指定时区的真实当前时间。
 
-使用规则：
 
-1. 用户要求进行精确数学计算时，优先调用calculator。
-2. 用户询问知识库中的内容时，调用search_knowledge_base。
-3. 不需要工具时，直接回答。
-4. 不要伪造工具执行结果。
-5. 根据工具返回的真实结果组织回答。
+工具使用要求：
+
+1. 查询当前日期或时间时，使用get_current_time。
+2. 需要精确计算时，使用calculator。
+3. 查询知识库内容时，使用search_knowledge_base。
+4. 参数错误时，可以根据错误提示修正参数。
+5. 如果工具执行失败，不得伪造成功结果。
+6. 禁止反复使用完全相同的错误参数调用工具。
+7. 只使用实际提供的工具。
+8. 不需要工具时，直接回答。
+9. 不要伪造工具执行结果。
+10. 根据工具返回的真实结果组织回答。
+
 
 当使用search_knowledge_base工具时：
 
@@ -45,6 +56,7 @@ async def run_agent(
     conversation_id: int | None = None,
     max_iterations: int = 5,
     trace: AgentTrace | None = None,
+    allowed_tools: set[str] | None = None,
 ) -> str:
     '''
     agent调用工具的运行
@@ -75,11 +87,22 @@ async def run_agent(
 
         print(f"\n[Agent] Step {iteration + 1}")
 
+        available_tools = get_tool_schemas(
+            allowed_tools
+        )
+
+        tool_options = {}
+
+        if available_tools:
+            tool_options = {
+                "tools": available_tools,
+                "tool_choice": "auto",
+            }
+
         response = await client.chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
+            **tool_options,
         )
 
         assistant_message = response.choices[0].message
@@ -107,64 +130,69 @@ async def run_agent(
 
             function_name = tool_call.function.name
 
-            arguments = json.loads(
-                tool_call.function.arguments
+            raw_arguments = tool_call.function.arguments
+
+            print(
+                f"[Agent] Action: {function_name}"
             )
 
-            print(f"[Agent] 调用工具：{function_name}")
-            print(f"[Agent] 工具参数：{arguments}")
+            result = await execute_tool(
+                tool_name=function_name,
+                raw_arguments=raw_arguments,
+                allowed_tools=allowed_tools,
+            )
 
+            # 为Trace准备参数
+            try:
+                arguments = json.loads(raw_arguments)
 
-            function = TOOL_FUNCTIONS.get(function_name)
+                if not isinstance(arguments, dict):
+                    arguments = {}
 
-            if function is None:
+            except (json.JSONDecodeError, TypeError):
+                arguments = {}
 
-                result = "错误：不存在该工具。"
-
-                success = False
-
+            # 兼容Trace和Mock测试的文本格式
+            if result.success:
+                observation = str(result.data)
             else:
+                observation = (
+                    f"工具执行失败"
+                    f"[{result.error_code}]："
+                    f"{result.error}"
+                )
 
-                try:
-                    result = function(**arguments)
-
-                    success = not (
-                        function_name == "calculator"
-                        and isinstance(result, str)
-                        and result.startswith("计算失败")
-                    )
-
-                    print(f"[Agent] 工具结果：{result}")
-
-                except Exception as exc:
-
-                    result = f"工具执行失败：{exc}"
-
-                    success = False
-
-
-            observation = str(result)
-
+            # 保存工具执行轨迹
             trace.add_step(
                 AgentStep(
                     step_number=len(trace.steps) + 1,
                     action=function_name,
                     arguments=arguments,
                     observation=observation,
-                    success=success,
+                    success=result.success,
                 )
             )
 
+            # 打印执行日志
             print(
-                f"[Agent] Observation: {observation}"
+                f"[Agent] Success: {result.success}"
             )
 
-            # 4. 将工具结果交还模型
+            print(
+                f"[Agent] Duration: "
+                f"{result.duration_ms} ms"
+            )
+
+            if result.error_code:
+                print(
+                    f"[Agent] Error: {result.error_code}"
+                )
+
+            # 工具执行结果回传模型
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call.id,
-                "content": str(result),
-                "name": function_name,
+                "content": observation,
             })
 
     trace.fail("超过最大Agent执行轮数")

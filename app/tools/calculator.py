@@ -65,24 +65,33 @@ def evaluate_node(node):
     raise ValueError("表达式包含不允许的语法")
 
 
+def calculate_or_raise(expression: str) -> str:
+    '''为统一工具执行器提供异常'''
+
+    if len(expression) > 200:
+        raise ValueError("表达式过长")
+
+    tree = ast.parse(
+        expression,
+        mode="eval",
+    )
+
+    result = evaluate_node(tree)
+
+    return str(result)
+
 
 def calculator(expression: str) -> str:
-    """
-    ai调用的计算器函数
-    """
-
+    '''AI调用的函数'''
+    
     try:
-        if len(expression) > 200:
-            raise ValueError("表达式过长")
-        
-        tree = ast.parse(
-            expression,
-            mode="eval",
-        )
 
-        result = evaluate_node(tree)
+        return calculate_or_raise(expression)
 
-        return str(result)
-
-    except (SyntaxError, ZeroDivisionError, OverflowError, ValueError) as exc:
+    except (
+        SyntaxError, 
+        ZeroDivisionError, 
+        OverflowError, 
+        ValueError
+    ) as exc:
         return f"计算失败：{exc}"
