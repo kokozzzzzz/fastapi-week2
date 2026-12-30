@@ -1,7 +1,6 @@
 import json
 
-from app.ai.client import client
-# from app.tools.registry import TOOLS, TOOL_FUNCTIONS
+from app.ai.client import client,get_llm_client
 
 from app.tools.registry import get_tool_schemas
 from app.tools.executor import execute_tool
@@ -12,6 +11,10 @@ from app.agent.agent_trace import (
     AgentStep,
     AgentTrace,
 )
+
+from app.agent.state import AgentState
+from app.agent.runner import advance
+from app.agent.checkpoint import save_checkpoint
 
 
 MODEL_NAME = setting.llm_model
@@ -201,6 +204,103 @@ async def run_agent(
 
 
 
+# 支持状态恢复的调用方式
+async def decide_next_action(
+    messages: list[dict],
+    allowed_tools: set[str],
+) -> dict:
+    '''创建模型决策函数'''
+
+    client = get_llm_client()
+
+    tools = get_tool_schemas(allowed_tools)
+
+    options = {}
+
+    if tools:
+
+        options = {
+            "tools": tools,
+            "tool_choice": "auto",
+        }
+
+    response = await client.chat.completions.create(
+        model=setting.llm_model,
+        messages=messages,
+        extra_body={
+            "thinking": {
+                "type": "disabled"
+            }
+        },
+        **options,
+    )
+
+    if not response.choices:
+        raise RuntimeError("模型未返回有效结果")
+
+    choice = response.choices[0]
+
+    if choice.finish_reason not in {
+        "stop",
+        "tool_calls",
+    }:
+        raise RuntimeError("模型响应未正常完成")
+
+    message = choice.message
+
+    return message.model_dump(
+        exclude_none=True
+    )
 
 
 
+async def run_stateful_agent(
+    state: AgentState,
+    *,
+    allowed_tools: set[str],
+    pause_after_round: bool = False,
+) -> AgentState:
+    '''创建支持状态管理的Agent函数'''
+
+    while state.status in {"ready", "paused"}:
+
+        # 日志记录
+        print(
+            f"\n[Agent] Run ID: {state.run_id}"
+        )
+
+        print(
+            f"[Agent] Round: {state.rounds + 1}"
+        )
+
+        try:
+
+            await advance(
+                state=state,
+                decide=decide_next_action,
+                execute=execute_tool,
+                allowed_tools=allowed_tools,
+            )
+
+        finally:
+
+            if state.status != "running":
+
+                path = save_checkpoint(state)
+
+                print(
+                    f"[Checkpoint] {path}"
+                )
+
+        print(
+            f"[Agent] Status: {state.status}"
+        )
+
+        print(
+            f"[Agent] Tool count: {state.tool_count}"
+        )
+
+        if pause_after_round:
+            break
+
+    return state

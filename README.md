@@ -11,6 +11,7 @@
 ### 项目亮点
 
 - **Agent 执行闭环**：模型自主选择工具 → 统一执行器校验并执行 Python 函数 → 工具结果回传模型 → 生成最终回答，全过程记录在 `AgentTrace` 中。
+- **有状态 Agent 与检查点恢复**：Agent 执行过程抽象为 `AgentState` 状态机（`ready` / `running` / `paused` / `completed` / `failed`），每轮结束后把状态原子写入 `output/checkpoints/{run_id}.json`，任务可在暂停后从检查点恢复，已执行的工具不会重复调用。
 - **RAG 与工具调用结合**：知识库检索被封装为 Agent 工具，模型可以在同一次对话中按需检索文档。
 - **MySQL + Redis 协同**：消息持久化到 MySQL，近期上下文缓存在 Redis，缓存缺失时自动从 MySQL 回填。
 - **分层架构**：路由、Schema、Service、RAG、Agent 基础设施、Tool 分层，模型调用、上下文管理、文档检索、工具注册与执行相互独立。
@@ -24,6 +25,7 @@
 3. 将多轮对话写入 MySQL，并用 Redis 缓存最近上下文。
 4. 上传 PDF / TXT 文档，切分、向量化后写入 ChromaDB，支持知识库问答。
 5. 通过 Function Calling 让模型自主调用计算器、知识库检索和当前时间工具，统一执行器负责参数校验、权限控制、超时与错误处理，并记录 Agent 执行轨迹；会话历史可与 Agent 结合。
+6. 基于 `AgentState` 与 checkpoint 实现有状态 Agent：单步推进状态机，每轮落盘检查点，支持暂停后按 `run_id` 恢复续跑（当前通过脚本演示，尚未接入 HTTP 接口）。
 
 ## 2. 项目功能
 
@@ -32,7 +34,7 @@
 | 大模型接入 | `POST /ai/chat` 问答、`POST /ai/summarize` 文本总结、`POST /ai/extract` 信息提取（支持少样本）、`POST /ai/chat/stream` SSE 流式问答；统一提示词管理与错误映射 |
 | 多轮对话 | 会话 / 消息持久化到 MySQL；Redis 缓存最近 20 条消息；上下文按 12000 字符预算裁剪；按用户隔离会话，越权返回 404 |
 | RAG 知识库 | PDF / TXT 上传解析；500 字符切分、100 字符重叠；bge-small-zh-v1.5 向量化；ChromaDB 余弦检索；返回答案与引用片段 |
-| Agent 工具调用 | 基于 DeepSeek Function Calling；工具注册表 + 统一执行器；内置 `calculator`、`search_knowledge_base`、`get_current_time`；Pydantic 参数校验、`allowed_tools` 权限控制、单工具超时、结构化 `ToolResult` 与错误码；`AgentTrace` 记录执行步骤；最多 5 轮工具调用；支持无状态 Agent 和会话内 Agent |
+| Agent 工具调用 | 基于 DeepSeek Function Calling；工具注册表 + 统一执行器；内置 `calculator`、`search_knowledge_base`、`get_current_time`；Pydantic 参数校验、`allowed_tools` 权限控制、单工具超时、结构化 `ToolResult` 与错误码；`AgentTrace` 记录执行步骤；最多 5 轮工具调用；支持无状态 Agent 和会话内 Agent；`AgentState` 状态机 + `advance()` 单步推进，每轮 checkpoint 持久化到 `output/checkpoints/{run_id}.json`，支持暂停后恢复续跑（`run_stateful_agent`，暂无 API） |
 | 用户与认证 | 注册、登录、当前用户；Argon2 密码哈希；JWT；用户 CRUD 与分页 |
 | 缓存 | Redis 读写 / TTL 演示；用户详情 Cache-Aside（`X-Cache: HIT/MISS`）；更新或删除后失效 |
 | 文件与外部 API | `.txt` / `.md` / `.pdf` 上传（5MB 限制）；GitHub 用户信息查询与错误映射 |
@@ -73,6 +75,8 @@ flowchart LR
 
     AGENT --> LLM["DeepSeek API"]
     AGENT --> EXEC["Tool Executor"]
+    AGENT --> STATE["AgentState / advance()"]
+    STATE --> CKPT[(output/checkpoints)]
     EXEC --> TOOLS["Tool Registry"]
     TOOLS --> CALC["calculator"]
     TOOLS --> SEARCH["search_knowledge_base"]
@@ -93,6 +97,7 @@ flowchart LR
 | 多轮会话 | 前端 → `/ai/conversations/{id}/chat/stream` → 上下文服务（Redis / MySQL）→ DeepSeek → 消息落库 |
 | 知识库问答 | 前端 → `/rag/ingest` 入库；`/rag/query` → 检索 ChromaDB → 拼接参考资料 → DeepSeek |
 | Agent | 前端 → `/ai/agent/chat` 或 `/ai/conversations/{id}/agent` → 模型选择工具 → `execute_tool` 校验并执行 → 结果回传模型（记录 `AgentTrace`） |
+| 有状态 Agent | 脚本 `tests/demo_agent_state.py` → `create_agent_state` → `run_stateful_agent` → `advance` 单步推进 → 每轮结束保存 checkpoint；`--resume <run_id>` 从检查点恢复 |
 
 ## 5. 项目目录结构
 
@@ -101,7 +106,11 @@ FastAPI-week2/
 ├── app/
 │   ├── main.py                     # 应用入口：创建 FastAPI 实例、注册中间件 / CORS / 路由、自动建表
 │   ├── agent/                      # Agent 基础设施
-│   │   └── agent_trace.py          # AgentStep / AgentTrace：记录工具调用步骤、状态与最终回答
+│   │   ├── agent_trace.py          # AgentStep / AgentTrace：记录工具调用步骤、状态与最终回答
+│   │   ├── state.py                # AgentState：有状态 Agent 的运行状态（run_id / messages / rounds / status 等）
+│   │   ├── memory.py               # create_agent_state()：组装 system 提示词、普通历史与用户问题的初始状态
+│   │   ├── runner.py               # advance()：单步推进状态机（模型决策 → 执行工具 → 更新状态）
+│   │   └── checkpoint.py           # save_checkpoint() / load_checkpoint()：状态原子写入 JSON 与恢复
 │   ├── ai/                         # 大模型接入层
 │   │   ├── client.py               # AsyncOpenAI 客户端复用、generate_answer()、stream_answer()
 │   │   ├── prompts.py              # chat / summary / extract / rag 系统提示词与消息构造
@@ -141,7 +150,7 @@ FastAPI-week2/
 │   │   └── rag_service.py          # 文档入库、语义检索、拼接参考资料并调用大模型
 │   ├── schemas/                    # Pydantic 请求 / 响应模型
 │   ├── services/                   # 业务逻辑层
-│   │   ├── agent_service.py        # Agent 循环：工具调用、结果回传、trace 记录、最多 5 轮
+│   │   ├── agent_service.py        # run_agent 无状态循环；run_stateful_agent / decide_next_action 有状态循环
 │   │   ├── ai_service.py           # chat / stream / summarize / extract 业务
 │   │   ├── auth_service.py         # 注册与登录校验
 │   │   ├── context_service.py      # 会话上下文组装：Redis 优先、MySQL 回填、字符预算裁剪
@@ -160,10 +169,13 @@ FastAPI-week2/
 │
 ├── tests/                          # pytest 自动化测试
 │   ├── conftest.py                 # 测试数据库、TestClient、auth_headers fixture
+│   ├── demo_agent_state.py         # 手动运行脚本：有状态 Agent 创建、暂停（--pause）与恢复（--resume）
 │   ├── test_agent.py               # Agent 工具调用（mock 大模型）
 │   ├── test_agent_loop.py          # 手动联调脚本：多场景 Agent 调用（调用真实模型）
 │   ├── test_agent_robust.py        # Agent 边界：闲聊、工具异常、循环上限、模型异常
+│   ├── test_agent_state.py         # AgentState 初始值、状态迁移、最大轮数与 create_agent_state
 │   ├── test_agent_trace.py         # AgentTrace / AgentStep 记录与状态切换
+│   ├── test_checkpoint.py          # checkpoint 保存 / 读取、缺失报错与恢复后不重复执行工具
 │   ├── test_conversation_agent.py  # 计算器安全边界与模型超时
 │   ├── test_conversations.py       # 会话越权访问返回 404
 │   ├── test_ai_prompts.py          # 提示词消息构造（不调用真实模型）
@@ -185,6 +197,8 @@ FastAPI-week2/
 │   ├── documents/                  # 上传的原始文档
 │   └── chroma/                     # ChromaDB 持久化目录
 ├── uploads/                        # /files 上传目录（运行时自动创建，已忽略）
+├── output/                         # 运行时输出（已加入 .gitignore）
+│   └── checkpoints/                # 有状态 Agent 的检查点 JSON（{run_id}.json）
 ├── examples/
 │   └── redis_demo.py               # Redis 基础操作练习脚本（独立运行）
 ├── conftest.py                     # 让 pytest 把项目根加入 sys.path
@@ -729,7 +743,67 @@ sequenceDiagram
 - `POST /ai/agent/chat`：无状态，不持久化、不需要登录，每次请求都是全新对话。
 - `POST /ai/conversations/{id}/agent`：需要登录，读取会话历史，调用 Agent 后把提问与回答写入 MySQL / Redis。
 
-### 9.5 认证、缓存与基础设施
+### 9.5 有状态 Agent：状态机、检查点与恢复
+
+`run_agent()` 把一次 Agent 执行封装在单次函数调用中，中途无法暂停或恢复。`app/agent/` 下新增的状态机实现把执行过程拆成可持久化的 `AgentState`，配合 checkpoint 支持暂停后从断点续跑。该能力目前由 `run_stateful_agent()` 提供，尚未接入 HTTP 接口，通过脚本验证。
+
+**状态模型 `AgentState`**
+
+`app/agent/state.py` 定义 Pydantic 模型 `AgentState`：
+
+| 字段 | 类型 / 默认值 | 说明 |
+| --- | --- | --- |
+| `run_id` | `UUID`，默认 `uuid4()` | 每次运行的唯一标识，同时作为 checkpoint 文件名 |
+| `conversation_id` | `int \| None` | 所属聊天会话，可空 |
+| `messages` | `list[dict]` | 当前任务的完整模型消息（system / user / assistant / tool） |
+| `rounds` | `int`，默认 0 | 已调用模型的轮数 |
+| `max_iterations` | `int`，默认 5，`ge=1` | 最大模型调用轮数 |
+| `tool_count` | `int`，默认 0 | 已执行工具次数 |
+| `status` | `Literal["ready","running","paused","completed","failed"]`，默认 `ready` | 当前任务状态 |
+| `final_answer` | `str \| None` | 最终回答 |
+| `error` | `str \| None` | 错误信息（如 `MAX_ITERATIONS` 或异常类名） |
+
+`app/agent/memory.py` 的 `create_agent_state()` 构造初始状态：`messages` 依次为 system 提示词、普通聊天历史、本轮用户问题。历史只保留 `role` 为 `user` / `assistant`、不带 `tool_calls` 且 `content` 为字符串的消息，避免把工具交互混入新任务。
+
+**单步推进 `advance()`**
+
+`app/agent/runner.py` 的 `advance(state, decide, execute, allowed_tools)` 只推进一步：
+
+1. 只有 `ready` / `paused` 状态可以继续执行，其他状态抛 `ValueError("当前状态不能继续执行")`；
+2. `rounds >= max_iterations` 时置为 `failed`、`error="MAX_ITERATIONS"` 并返回；
+3. 进入 `running`，`rounds += 1`，调用 `decide(messages, allowed_tools)` 获得模型回复 dict；
+4. 回复没有 `tool_calls`：空回答抛 `ValueError("模型返回空回答")`；否则追加到 `messages`，写入 `final_answer`，状态变为 `completed`；
+5. 回复含 `tool_calls`：逐个调用 `execute()` 并累加 `tool_count`；成功时观察值为 `str(result.data)`，失败时为 `工具执行失败[error_code]：error`；
+6. 把 assistant 消息与全部 `role="tool"` 消息作为一个批次追加到 `messages`；若已达最大轮数则置为 `failed` + `MAX_ITERATIONS`，否则置为 `paused` 等待下一轮；
+7. 任何异常（含 `asyncio.CancelledError`）都会把状态置为 `failed`、`error` 记为异常类名，然后继续抛出。
+
+工具结果和 `rounds` 都在本轮内写入 `state`，因此暂停后恢复时模型能直接看到上一轮的工具结果，已成功的工具不会被重复执行。
+
+**模型决策 `decide_next_action()`**
+
+`app/services/agent_service.py` 的 `decide_next_action(messages, allowed_tools)` 通过 `get_llm_client()` 调用 `setting.llm_model`，按 `allowed_tools` 生成 tools 并关闭 thinking 模式；校验 `choices` 非空且 `finish_reason` 为 `stop` / `tool_calls`（否则抛 `RuntimeError`），返回 `message.model_dump(exclude_none=True)` 供 `advance()` 使用。
+
+**状态循环与 checkpoint**
+
+- `run_stateful_agent(state, *, allowed_tools, pause_after_round=False)`：在 `ready` / `paused` 状态下循环调用 `advance()`；`finally` 中只要状态不是 `running` 就调用 `save_checkpoint(state)` 落盘；`pause_after_round=True` 时执行一轮即停止，便于分步演示。
+- `save_checkpoint(state, directory=CHECKPOINT_DIR)`（`app/agent/checkpoint.py`）：`status == "running"` 时拒绝保存（抛 `ValueError`）；先写临时文件再 `replace()` 原子替换为 `output/checkpoints/{run_id}.json`，中断时不会留下半截 JSON。
+- `load_checkpoint(run_id, directory=CHECKPOINT_DIR)`：把 `run_id` 校验为 UUID 后读取 JSON 还原为 `AgentState`；文件不存在抛 `FileNotFoundError`。
+
+**演示脚本**
+
+`tests/demo_agent_state.py` 演示完整流程（知识库检索 + 计算器 + 查询北京时间并生成报告）：
+
+```bash
+# 执行一轮后暂停并保存 checkpoint
+python -m tests.demo_agent_state --pause
+
+# 按脚本输出的任务 ID 恢复执行
+python -m tests.demo_agent_state --resume <run_id>
+```
+
+首次运行（不带 `--resume`）会创建新状态并保存初始 checkpoint。脚本直接调用真实 DeepSeek，需要有效 `DEEPSEEK_API_KEY`，不读写会话数据库。
+
+### 9.6 认证、缓存与基础设施
 
 - **认证**：`pwdlib` 的 Argon2 哈希密码；`PyJWT` 签发 / 校验 token，payload 包含 `sub`（用户 ID）和 `exp`（UTC 过期时间）；`OAuth2PasswordBearer(tokenUrl="/auth/login")` 提取 Bearer token。
 - **用户缓存**：`GET /users/{user_id}` 使用 Cache-Aside，key 为 `user:{user_id}`，TTL 由 `USER_CACHE_TTL` 控制；响应头 `X-Cache` 标记 `HIT` / `MISS`，更新或删除用户时自动使缓存失效。
@@ -780,7 +854,9 @@ pytest tests/test_agent_robust.py -v
 | `tests/test_calculator.py` | 合法表达式（加减乘除、括号、负数）与非法输入（除零、`__import__` 调用） |
 | `tests/test_agent.py` | mock 大模型：第一轮要求调用 `calculator`，第二轮返回最终回答，断言调用次数 |
 | `tests/test_agent_robust.py` | 普通问候不调用工具、工具执行失败兜底、无限工具调用在 5 轮后停止、模型 API 异常向上抛出 |
+| `tests/test_agent_state.py` | `AgentState` 默认值与唯一 `run_id`、非法状态校验、`create_agent_state` 消息组装；`advance()` 直接完成、已完成状态拒绝执行、达到 `max_iterations` 置为 `failed` |
 | `tests/test_agent_trace.py` | `AgentTrace` 记录步骤，`finish` / `fail` 切换状态 |
+| `tests/test_checkpoint.py` | checkpoint 保存 / 读取往返一致、文件缺失抛 `FileNotFoundError`、`running` 状态拒绝保存；暂停 → 保存 → 恢复后完成任务且工具只执行一次 |
 | `tests/test_tool_registry.py` | 内置工具已注册、Schema 生成、重复注册抛 `ValueError`、`allowed_tools` 过滤与空集合 |
 | `tests/test_tool_executor.py` | 执行器：calculator 成功、除零 `EXECUTION_ERROR`、参数化非法参数 `INVALID_ARGUMENTS`、未知工具 `UNKNOWN_TOOL`、`get_current_time` 时区偏移、权限拒绝 `PERMISSION_DENIED`、异步工具、超时 `TIMEOUT` |
 | `tests/test_conversation_agent.py` | 计算器安全边界（超长表达式、超大指数、代码注入）与模型超时异常 |
@@ -793,7 +869,9 @@ pytest tests/test_agent_robust.py -v
 
 > `test_agent.py`、`test_agent_robust.py`、`test_conversation_agent.py` 通过 `unittest.mock.patch` 替换 `client.chat.completions.create`，`test_agent_trace.py`、`test_tool_registry.py`、`test_tool_executor.py` 本地执行，都不会真实调用 DeepSeek，也不消耗 API 额度。
 >
-> `tests/test_agent_loop.py` 与 `tests/test_react_agent.py` 是**手动联调脚本**：文件中没有 `test_*` 用例（pytest 会收集文件但不会执行任何用例），脚本直接调用真实 DeepSeek，需要有效的 `DEEPSEEK_API_KEY`。覆盖普通聊天、单工具调用、多工具组合、除零异常、达到最大轮数、查询北京时间 / 东京时间以及三工具综合任务。在项目根目录运行：`python -m tests.test_react_agent` 或 `python -m tests.test_agent_loop`。
+> `test_agent_state.py`、`test_checkpoint.py` 用 `AsyncMock` 替代 `decide` / `execute`，checkpoint 写入 pytest 的 `tmp_path`，同样不调用真实模型，也不会污染 `output/checkpoints/`。
+>
+> `tests/test_agent_loop.py`、`tests/test_react_agent.py` 与 `tests/demo_agent_state.py` 是**手动联调脚本**：文件中没有 `test_*` 用例（pytest 会收集文件但不会执行任何用例），脚本直接调用真实 DeepSeek，需要有效的 `DEEPSEEK_API_KEY`。前两者覆盖普通聊天、单工具调用、多工具组合、除零异常、达到最大轮数、查询北京时间 / 东京时间以及三工具综合任务；`demo_agent_state.py` 用于演示有状态 Agent 的暂停与恢复。在项目根目录运行：`python -m tests.test_react_agent`、`python -m tests.test_agent_loop` 或 `python -m tests.demo_agent_state --pause`。
 >
 > `test_vector_store.py` 会向真实的 `data/chroma/` 写入 4 条测试片段（`source=test.txt`、`document_id=test_document`），运行后知识库会残留这些数据；`test_rag_ingest.py` 已拦截向量写入，不会污染知识库。
 >
@@ -832,6 +910,7 @@ pytest tests/test_agent_robust.py -v
 - **依赖安装细节**：`requirements.txt` 当前为 UTF-16 LE 编码，且固定 CUDA 版 torch；CPU / macOS 环境需要额外处理。
 - **Agent 工具与权限配置**：同步工具通过 `asyncio.to_thread()` 在线程池执行，已配置单工具超时（`calculator` / `get_current_time` 3 秒、`search_knowledge_base` 30 秒）；知识库检索固定 `top_k=3`；`allowed_tools` 只在服务层生效，API 尚未按用户或角色配置工具权限；`get_current_time` 只支持 4 个固定时区；`calculator` 不支持百分比、数学函数或单位换算。
 - **Agent 追踪未持久化**：`AgentTrace` 只保存在内存中，不随接口返回也不写入数据库；步骤日志目前用 `print` 输出到标准输出。
+- **有状态 Agent 未接入接口**：`run_stateful_agent()` 目前只通过手动脚本 `tests/demo_agent_state.py` 调用，HTTP 接口仍使用无状态的 `run_agent()`；checkpoint 以本地 JSON 文件保存在 `output/checkpoints/`，没有清理策略和并发控制；有状态路径不复用 `AgentTrace`，也不支持流式输出。
 - **测试环境依赖较重**：运行 pytest 需要 MySQL、Redis、`GITHUB_TOKEN`、`DEEPSEEK_API_KEY` 和本地 RAG 测试文件；尚未配置 CI。
 
 ### 12.2 后续优化方向
@@ -839,7 +918,7 @@ pytest tests/test_agent_robust.py -v
 - **安全与权限**：为 RAG / Agent 接口增加 JWT 或 API Key 鉴权，补充限流与请求配额。
 - **数据库迁移**：接入 Alembic，支持表结构版本化管理。
 - **异步任务**：把文档解析、向量化和入库放入后台任务（如 Arq / Celery），接口先返回任务状态。
-- **Agent 能力**：把 `allowed_tools` 接入接口层的用户 / 角色权限配置，持久化并暴露 `AgentTrace`，支持流式工具调用事件、更多工具（天气、搜索、数据库查询）以及 MCP 工具接入。
+- **Agent 能力**：把 `allowed_tools` 接入接口层的用户 / 角色权限配置，持久化并暴露 `AgentTrace`，支持流式工具调用事件、更多工具（天气、搜索、数据库查询）以及 MCP 工具接入；将有状态 Agent（创建 / 暂停 / 恢复任务）与 checkpoint 持久化接入 API 和数据库。
 - **RAG 效果**：按标题 / 段落结构切分，增加混合检索与 rerank，支持文档列表、删除和原始文件名溯源。
 - **会话体验**：发送消息时更新 `updated_at`，支持自动生成会话标题、删除会话、重命名会话。
 - **可观测性**：把 Agent 的 `print` 步骤日志替换为结构化日志并持久化 `AgentTrace`，接入请求追踪和指标监控，方便排查模型调用与检索耗时。

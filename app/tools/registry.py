@@ -75,6 +75,7 @@ register_tool(
 def get_tool_schemas(
     allowed_tools: set[str] | None = None,
 ) -> list[dict]:
+    '''注册允许的工具'''
 
     tools = []
 
